@@ -18,6 +18,12 @@ class SecurityHeaders
     {
         $response = $next($request);
 
+        if ($request->is('login', 'register', 'forgot-password', 'reset-password/*', 'auth/*')) {
+            $response->headers->set('Cache-Control', 'no-store, private, max-age=0');
+            $response->headers->set('Pragma', 'no-cache');
+            $response->headers->set('Expires', '0');
+        }
+
                 // Content Security Policy
         $csp = [
             "default-src 'self'",

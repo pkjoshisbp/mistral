@@ -212,6 +212,147 @@ class ShopifyApiService
     }
 
     /**
+     * Resolve an exact variant SKU through Shopify's indexed GraphQL search.
+     * The REST catalog helper reads only one page, so it cannot reliably decide
+     * that a SKU is absent from a store with more than 250 products.
+     */
+    public function findProductsByExactSku(string $sku): array
+    {
+        $sku = trim($sku);
+        if ($sku === '' || !$this->shopDomain || !$this->accessToken) {
+            return [];
+        }
+
+        $cacheKey = 'shopify_exact_sku_' . sha1(strtolower($this->shopDomain . '|' . $sku));
+
+        return Cache::remember($cacheKey, 300, function () use ($sku) {
+            $query = <<<'GRAPHQL'
+query FindProductBySku($query: String!) {
+  shop { currencyCode }
+  productVariants(first: 10, query: $query) {
+    nodes {
+      sku
+      title
+      price
+      inventoryQuantity
+      availableForSale
+      product {
+        id
+        title
+        handle
+        descriptionHtml
+        onlineStoreUrl
+        productType
+        vendor
+        status
+        featuredImage { url }
+        variants(first: 100) {
+          nodes {
+            id
+            title
+            sku
+            price
+            inventoryQuantity
+            availableForSale
+            selectedOptions { name value }
+          }
+        }
+      }
+    }
+  }
+}
+GRAPHQL;
+
+            try {
+                $response = Http::timeout(10)
+                    ->withHeaders([
+                        'X-Shopify-Access-Token' => $this->accessToken,
+                        'Content-Type' => 'application/json',
+                    ])
+                    ->post("https://{$this->shopDomain}/admin/api/{$this->apiVersion}/graphql.json", [
+                        'query' => $query,
+                        'variables' => ['query' => 'sku:' . $sku],
+                    ]);
+
+                if (!$response->successful() || !empty($response->json('errors'))) {
+                    Log::warning('[SHOPIFY] Exact SKU GraphQL lookup failed', [
+                        'shop_domain' => $this->shopDomain,
+                        'sku' => $sku,
+                        'status' => $response->status(),
+                        'errors' => $response->json('errors'),
+                    ]);
+
+                    return [];
+                }
+
+                $currency = strtoupper(trim((string) $response->json('data.shop.currencyCode', 'USD')));
+                $nodes = $response->json('data.productVariants.nodes', []);
+                if (!is_array($nodes)) {
+                    return [];
+                }
+
+                $products = [];
+                foreach ($nodes as $node) {
+                    if (!is_array($node)
+                        || strcasecmp(trim((string) ($node['sku'] ?? '')), $sku) !== 0
+                        || !is_array($node['product'] ?? null)
+                        || strtoupper(trim((string) data_get($node, 'product.status', 'ACTIVE'))) !== 'ACTIVE') {
+                        continue;
+                    }
+
+                    $product = $node['product'];
+                    $productId = (string) ($product['id'] ?? $product['handle'] ?? $product['title'] ?? '');
+                    $variants = array_values(array_filter(array_map(static function ($variant) {
+                        if (!is_array($variant)) {
+                            return null;
+                        }
+
+                        $inventory = max(0, (int) ($variant['inventoryQuantity'] ?? 0));
+
+                        return [
+                            'id' => $variant['id'] ?? null,
+                            'title' => $variant['title'] ?? 'Default Title',
+                            'sku' => trim((string) ($variant['sku'] ?? '')),
+                            'price' => $variant['price'] ?? null,
+                            'inventory' => $inventory,
+                            'available' => (bool) ($variant['availableForSale'] ?? ($inventory > 0)),
+                            'selected_options' => is_array($variant['selectedOptions'] ?? null) ? $variant['selectedOptions'] : [],
+                        ];
+                    }, data_get($product, 'variants.nodes', []))));
+
+                    $inventory = max(0, (int) ($node['inventoryQuantity'] ?? 0));
+                    $products[$productId] = [
+                        'id' => $product['id'] ?? null,
+                        'title' => trim((string) ($product['title'] ?? '')),
+                        'description' => strip_tags((string) ($product['descriptionHtml'] ?? '')),
+                        'price' => $node['price'] ?? null,
+                        'currency' => $currency !== '' ? $currency : 'USD',
+                        'inventory' => $inventory,
+                        'available' => (bool) ($node['availableForSale'] ?? ($inventory > 0)),
+                        'url' => trim((string) ($product['onlineStoreUrl'] ?? ''))
+                            ?: "https://{$this->shopDomain}/products/" . trim((string) ($product['handle'] ?? '')),
+                        'image' => data_get($product, 'featuredImage.url'),
+                        'product_type' => $product['productType'] ?? null,
+                        'vendor' => $product['vendor'] ?? null,
+                        'variants' => $variants,
+                        'skus' => array_values(array_filter(array_map(static fn ($variant) => $variant['sku'] ?? null, $variants))),
+                    ];
+                }
+
+                return array_slice(array_values($products), 0, 10);
+            } catch (\Throwable $exception) {
+                Log::warning('[SHOPIFY] Exact SKU GraphQL lookup exception', [
+                    'shop_domain' => $this->shopDomain,
+                    'sku' => $sku,
+                    'error' => $exception->getMessage(),
+                ]);
+
+                return [];
+            }
+        });
+    }
+
+    /**
      * Return the max relevance score from the last searchProducts() call.
      * Score >= 5 means at least one title matched a keyword.
      */

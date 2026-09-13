@@ -87,7 +87,7 @@ class EscalationMagicConsole extends Component
             return;
         }
 
-        ChatMessage::create([
+        $agentMessage = ChatMessage::create([
             'conversation_id' => $this->conversation->id,
             'sender_type' => 'agent',
             'sender_name' => 'Escalation Agent',
@@ -104,9 +104,12 @@ class EscalationMagicConsole extends Component
             'last_activity_at' => now(),
         ]);
 
+        $visitorNotificationService = app(\App\Services\AgentReplyVisitorNotificationService::class);
+        $visitorNotification = $visitorNotificationService->notify($this->conversation, $agentMessage);
+
         $this->conversation->refresh()->load(['messages', 'organization']);
         $this->replyMessage = '';
-        session()->flash('success', 'Reply sent.');
+        session()->flash('success', $visitorNotificationService->successMessage($visitorNotification, 'Reply sent.'));
     }
 
     private function validateMagicLink(ChatConversation $conv, string $token, bool $touchUsage): bool

@@ -5,7 +5,9 @@ return [
     'organization' => env('OPENAI_ORGANIZATION'),
     'request_timeout' => env('OPENAI_REQUEST_TIMEOUT', 30),
     'default_model' => env('OPENAI_DEFAULT_MODEL', 'gpt-5-mini'),
-    'query_understanding_model' => env('OPENAI_QUERY_UNDERSTANDING_MODEL', env('OPENAI_DEFAULT_MODEL', 'gpt-5-mini')),
+    'query_understanding_model' => env('OPENAI_QUERY_UNDERSTANDING_MODEL', 'gpt-5-mini'),
+    'query_understanding_reasoning_effort' => env('OPENAI_QUERY_UNDERSTANDING_REASONING_EFFORT', 'low'),
+    'query_understanding_max_completion_tokens' => env('OPENAI_QUERY_UNDERSTANDING_MAX_COMPLETION_TOKENS', 800),
     'max_completion_tokens' => env('OPENAI_MAX_COMPLETION_TOKENS', 4096),
     'widget_max_visible_tokens' => env('OPENAI_WIDGET_MAX_VISIBLE_TOKENS', 1200),
     'widget_reasoning_buffer_min_tokens' => env('OPENAI_WIDGET_REASONING_BUFFER_MIN_TOKENS', 1200),
@@ -20,6 +22,16 @@ return [
     |
     */
     'pricing_per_million' => [
+        'gpt-5.4' => [
+            'input' => (float) env('OPENAI_GPT54_INPUT_PER_1M', 2.50),
+            'cached_input' => (float) env('OPENAI_GPT54_CACHED_INPUT_PER_1M', 0.25),
+            'output' => (float) env('OPENAI_GPT54_OUTPUT_PER_1M', 15.00),
+        ],
+        'gpt-5.4-mini' => [
+            'input' => (float) env('OPENAI_GPT54_MINI_INPUT_PER_1M', 0.75),
+            'cached_input' => (float) env('OPENAI_GPT54_MINI_CACHED_INPUT_PER_1M', 0.075),
+            'output' => (float) env('OPENAI_GPT54_MINI_OUTPUT_PER_1M', 4.50),
+        ],
         'gpt-5.2' => [
             'input' => (float) env('OPENAI_GPT52_INPUT_PER_1M', 1.75),
             'cached_input' => (float) env('OPENAI_GPT52_CACHED_INPUT_PER_1M', 0.175),

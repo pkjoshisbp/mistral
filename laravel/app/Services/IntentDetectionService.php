@@ -151,6 +151,10 @@ class IntentDetectionService
      */
     public function detectIntent(string $query, int $organizationId): array
     {
+        $routing = app(\App\Services\Widget\WidgetQueryRouting::class);
+        if ($routing->requestsHuman($query)) {
+            return $routing->handoffAnalysis($query) + ['route_analysis' => $this->analyzeRoutePlan($query, $organizationId)];
+        }
         $rawQuery = trim($query);
         $query = strtolower($rawQuery);
 
@@ -213,6 +217,10 @@ class IntentDetectionService
     public function analyzeRoutePlan(string $query, int $organizationId): array
     {
         $query = trim($query);
+        if (app(\App\Services\Widget\WidgetQueryRouting::class)->requestsHuman($query)) {
+            return ['primary_route' => 'human_handoff', 'signals' => [], 'slots' => [],
+                'requires_product_resolution' => false, 'policy_only' => false];
+        }
         if ($query === '') {
             return [
                 'primary_route' => 'unknown',

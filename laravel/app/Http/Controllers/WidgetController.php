@@ -19,12 +19,15 @@ use App\Services\AiAgentService;
 use App\Services\FaqFollowUpService;
 use App\Services\FollowUpStateService;
 use App\Services\Widget\OrganizationWidgetBehaviorRegistry;
+use App\Services\Widget\WidgetAttributionService;
 use App\Services\WidgetSpamGuard;
 use App\Services\LocationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\URL;
+use Illuminate\Support\Arr;
 use App\Mail\ChatEscalationNotification;
 use App\Mail\ChatInteractionDigestNotification;
 use Illuminate\Support\Str;
@@ -215,6 +218,9 @@ class WidgetController
             'widgetButtonBackground' => $resolvedLauncherBackground,
             'welcomeMessage' => $settings['welcome_message'] ?? 'Hello! How can I help you today?',
             'chatHistoryTtlHours' => (int)($settings['chat_history_ttl_hours'] ?? 24),
+            'feedbackEnabled' => array_key_exists('widget_feedback_enabled', $settings)
+                ? (bool) $settings['widget_feedback_enabled']
+                : true,
             'requireContactForGuests' => (bool)($settings['require_contact_for_guests'] ?? false),
             'contactFields' => is_array($settings['widget_contact_fields'] ?? null) ? $settings['widget_contact_fields'] : [],
             'starterPrompts' => $starterPrompts,
@@ -228,6 +234,7 @@ class WidgetController
                 ? false
                 : (array_key_exists('branding_text_enabled', $settings) ? (bool)$settings['branding_text_enabled'] : true),
             'brandingText' => trim((string)($settings['branding_text'] ?? 'AI Chat Support')) ?: 'AI Chat Support',
+            'attributionUrl' => app(WidgetAttributionService::class)->attributionUrl($organization),
             'standardAttribution' => $useShopifyStandardAttribution,
             // Shopify integration flag
             'isShopify' => $hasShopifyIntegration,
@@ -422,8 +429,6 @@ class WidgetController
                     ->header('X-Robots-Tag', 'noindex, nofollow');
             }
 
-            $this->primeFollowUpTranslationMap($organization);
-
             if (!$this->isWidgetRequestAllowedForOrganization($organization, $request)) {
                 return response()->json(['error' => 'Widget request origin is not allowed for this organization'], 403)
                     ->header('X-Robots-Tag', 'noindex, nofollow');
@@ -442,15 +447,23 @@ class WidgetController
             $userInfo = $request->input('user_info', []);
             $visitorInfo = $request->input('visitor_info', []); // For backward compatibility
             $isShopify = $request->input('is_shopify', false); // Widget flag for Shopify stores
+
+            $organization = $this->resolveIncomingWidgetOrganization(
+                $organization,
+                $message,
+                $sessionId,
+                $request
+            );
+            $this->primeFollowUpTranslationMap($organization);
             
             // Merge user_info and visitor_info
             $allUserInfo = array_merge($userInfo, $visitorInfo);
 
-            // Extract location information
-            $country = $request->input('country') ?? $allUserInfo['country'] ?? null;
-            $region = $request->input('region') ?? $allUserInfo['region'] ?? null;
-            $location = $request->input('location') ?? $allUserInfo['location'] ?? null;
-            $city = $request->input('city') ?? $allUserInfo['city'] ?? null;
+            $resolvedLocation = $this->resolveWidgetLocationInfo($request, $allUserInfo);
+            $country = $resolvedLocation['country'] ?? null;
+            $region = $resolvedLocation['region'] ?? null;
+            $location = $resolvedLocation['location'] ?? null;
+            $city = $resolvedLocation['city'] ?? null;
             $sessionMetadata = $this->buildLeadSessionMetadata($request, $allUserInfo);
             $intentResult = null;
 
@@ -486,7 +499,7 @@ class WidgetController
                 (string) $message,
                 (string) $responseLanguage
             );
-            $messageForInference = $inferenceInput['inference_query'];
+            $messageForInference = $this->stripWidgetTestingPrefix((string) $inferenceInput['inference_query']);
             $languagePromptInstruction = $inferenceInput['prompt_instruction'];
             $allowNoContextInstructionalResponse = $this->shouldAllowNoContextInstructionalResponse(
                 (string) $message,
@@ -505,6 +518,47 @@ class WidgetController
                 : ChatConversation::where('conversation_id', $sessionId)
                     ->where('organization_id', $organization->id)
                     ->first();
+            if (! $existingConversation) {
+                $existingConversation = $this->startWidgetConversation(
+                    $organization,
+                    $sessionId,
+                    $allUserInfo,
+                    compact('country', 'region', 'location', 'city')
+                );
+            }
+
+            if ($existingConversation && in_array($existingConversation->agent_status, ['agent_assigned', 'agent_active'], true)) {
+                $handoffText = 'A human agent is reviewing your message and will reply shortly.';
+
+                $conversation = $this->saveConversationToDatabase(
+                    $organization,
+                    $sessionId,
+                    $message,
+                    $handoffText,
+                    $allUserInfo,
+                    compact('country', 'region', 'location', 'city'),
+                    $intentResult
+                );
+
+                if ($conversation) {
+                    $conversation->update([
+                        'agent_last_active_at' => now(),
+                        'last_activity_at' => now(),
+                    ]);
+                }
+
+                return response()->json(['response' => $handoffText])
+                    ->header('X-Robots-Tag', 'noindex, nofollow');
+            }
+
+            $handoffText = $this->respondToHumanRequest(
+                $organization, (string) $sessionId, (string) $message, (string) $messageForInference,
+                $allUserInfo, compact('country', 'region', 'location', 'city'), $request, $sessionMetadata
+            );
+            if ($handoffText !== null) {
+                return response()->json(['response' => $handoffText, 'session_id' => $sessionId,
+                    'timestamp' => now()->toISOString()])->header('X-Robots-Tag', 'noindex, nofollow');
+            }
             $previousContextPayloads = $existingConversation->metadata['last_context_payloads'] ?? [];
             $pendingFollowUpState = $this->followUpStateService->getPendingState($existingConversation);
             $hasPendingFollowUpState = is_array($pendingFollowUpState) && !empty($pendingFollowUpState);
@@ -558,6 +612,52 @@ class WidgetController
                     )))),
                 ] : null,
             ], static fn ($value) => !($value === null || $value === [] || $value === '')));
+
+            if ($this->isGreetingOnlyMessage((string) $message)) {
+                $greetingResponse = $this->buildSimpleGreetingResponse($organization);
+                $conversation = $this->saveConversationToDatabase(
+                    $organization,
+                    $sessionId,
+                    $message,
+                    $greetingResponse,
+                    $allUserInfo,
+                    compact('country', 'region', 'location', 'city'),
+                    ['intent' => 'greeting', 'confidence' => 1.0, 'method' => 'deterministic']
+                );
+
+                $this->debugData['response_path'] = 'deterministic_greeting';
+                $this->debugData['total_elapsed_ms'] = (int) round((microtime(true) - $requestStartedAt) * 1000);
+                $this->writeDebugLog($conversation);
+
+                return response()->json([
+                    'response' => $greetingResponse,
+                    'session_id' => $sessionId,
+                    'timestamp' => now()->toISOString(),
+                ])->header('X-Robots-Tag', 'noindex, nofollow');
+            }
+
+            if ($this->isExplicitServiceDecline((string) $message)) {
+                $declineResponse = $this->buildServiceDeclineResponse((string) $message);
+                $conversation = $this->saveConversationToDatabase(
+                    $organization,
+                    $sessionId,
+                    $message,
+                    $declineResponse,
+                    $allUserInfo,
+                    compact('country', 'region', 'location', 'city'),
+                    ['intent' => 'conversation_end', 'confidence' => 1.0, 'method' => 'deterministic']
+                );
+
+                $this->debugData['response_path'] = 'deterministic_service_decline';
+                $this->debugData['total_elapsed_ms'] = (int) round((microtime(true) - $requestStartedAt) * 1000);
+                $this->writeDebugLog($conversation);
+
+                return response()->json([
+                    'response' => $declineResponse,
+                    'session_id' => $sessionId,
+                    'timestamp' => now()->toISOString(),
+                ])->header('X-Robots-Tag', 'noindex, nofollow');
+            }
 
             if (
                 $this->isMinimalAcknowledgementMessage((string) $message)
@@ -689,6 +789,15 @@ class WidgetController
                 );
             }
 
+
+            $handoffText = $this->respondToHumanRequest(
+                $organization, (string) $sessionId, (string) $message, (string) $messageForInference,
+                $allUserInfo, compact('country', 'region', 'location', 'city'), $request, $sessionMetadata, $queryUnderstanding
+            );
+            if ($handoffText !== null) {
+                return response()->json(['response' => $handoffText, 'session_id' => $sessionId,
+                    'timestamp' => now()->toISOString()])->header('X-Robots-Tag', 'noindex, nofollow');
+            }
             if (is_array($queryUnderstanding)) {
                 $intentResult = $this->intentResultFromQueryUnderstanding($queryUnderstanding);
             } elseif (!$isAffirmativeContinuationForIntent && ($aiProvider === 'openai' || $this->shouldRunWidgetIntentDetection($organization))) {
@@ -726,6 +835,12 @@ class WidgetController
             if (is_array($queryUnderstanding)) {
                 $routeAnalysis = $this->mergeRouteAnalysisWithQueryUnderstanding($routeAnalysis, $queryUnderstanding);
             }
+            $isPolicySupportIntent = $this->queryUnderstandingIntentMatches(
+                $queryUnderstanding,
+                ['support', 'policy'],
+                $this->isPolicySupportQuestion((string) $message)
+            );
+            $allowsKnowledgeRetrieval = $this->queryUnderstandingAllowsKnowledgeRetrieval($queryUnderstanding);
             $this->debugData['extra'] = array_filter([
                 'route_primary' => $routeAnalysis['primary_route'] ?? null,
                 'route_signals' => $routeAnalysis['signals'] ?? [],
@@ -747,34 +862,11 @@ class WidgetController
             }
 
 
-            if ($existingConversation && in_array($existingConversation->agent_status, ['agent_assigned', 'agent_active'], true)) {
-                $handoffText = 'A human agent is reviewing your message and will reply shortly.';
-
-                $conversation = $this->saveConversationToDatabase(
-                    $organization,
-                    $sessionId,
-                    $message,
-                    $handoffText,
-                    $allUserInfo,
-                    compact('country', 'region', 'location', 'city'),
-                    $intentResult
-                );
-
-                if ($conversation) {
-                    $conversation->update([
-                        'agent_last_active_at' => now(),
-                        'last_activity_at' => now(),
-                    ]);
-                }
-
-                return response()->json(['response' => $handoffText])
-                    ->header('X-Robots-Tag', 'noindex, nofollow');
-            }
-
             // Log and save lead capture if provided
             if (!empty($allUserInfo) && isset($allUserInfo['name'])) {
                 Log::info('Lead captured via widget', [
-                    'org_id' => $orgId,
+                    'org_id' => $organization->id,
+                    'requested_org' => $orgId,
                     'session_id' => $sessionId,
                     'user_info' => $allUserInfo,
                     'location' => compact('country', 'region', 'location', 'city')
@@ -798,10 +890,17 @@ class WidgetController
                     compact('country', 'region', 'location', 'city'),
                     $sessionMetadata
                 );
-                Log::info('Lead upserted via widget', ['org_id' => $orgId, 'session_id' => $sessionId]);
+                Log::info('Lead upserted via widget', [
+                    'org_id' => $organization->id,
+                    'requested_org' => $orgId,
+                    'session_id' => $sessionId,
+                ]);
             }
 
-            if ($this->isNumericOnlyMessage($message) && !$this->shouldBypassNumericGuard($existingConversation)) {
+            if ($this->isNumericOnlyMessage($message)
+                && !$this->shouldBypassNumericGuard($existingConversation)
+                && !$this->hasAuthoritativeQueryUnderstanding($queryUnderstanding)
+            ) {
                 $clarifyResponse = $this->buildClarifyNumberResponse();
 
                 $conversation = $this->saveConversationToDatabase(
@@ -987,6 +1086,10 @@ class WidgetController
                 $reusePreviousVerifiedAnswer = true;
             }
 
+            if (!$allowsKnowledgeRetrieval && !$this->queryUnderstandingAllowsShopifyLookup($queryUnderstanding)) {
+                $canReusePreviousContext = false;
+            }
+
             // Load Shopify integration early — before the query rewrite — so we can skip
             // the LLM rewrite call for Shopify orgs. Shopify queries already have entity
             // context (order ID, product name) in $searchQuery from the combined-query step
@@ -1021,7 +1124,7 @@ class WidgetController
             try {
                 $integration = $shopifyIntegration; // already loaded above
 
-                if ($integration !== null) {
+                if ($integration !== null && $this->queryUnderstandingAllowsShopifyLookup($queryUnderstanding, $routeAnalysis, $intentResult, (string) $messageForInference)) {
                     // If this is a short referential follow-up (e.g. "track it for me",
                     // "where is it") AND we already have prior turns in Redis, skip the
                     // Shopify API call entirely. The LLM already has the order/tracking
@@ -1166,7 +1269,13 @@ class WidgetController
                                         $shopifyContext .= "\n";
 
                                         if ($isSpecificMatch && !empty($p['description'])) {
-                                            $shopifyContext .= "  Details: " . substr(strip_tags($p['description']), 0, 400) . "\n";
+                                            // Exact product descriptions often put dimensions and
+                                            // pack sizes after the introductory copy. Keep enough of
+                                            // the verified description to include those specifications.
+                                            $shopifyContext .= "  Details: " . mb_substr(strip_tags($p['description']), 0, 1200) . "\n";
+                                        }
+                                        if ($isSpecificMatch && !empty($p['skus'])) {
+                                            $shopifyContext .= "  SKU: " . implode(', ', array_filter(array_map('strval', $p['skus']))) . "\n";
                                         }
                                         if ($isSpecificMatch && !empty($p['variants'])) {
                                             $variantTitles = array_filter(array_column($p['variants'], 'title'), fn($v) => $v !== 'Default Title');
@@ -1265,6 +1374,7 @@ class WidgetController
                     }
                     $actionResult = $actionService->processQuery($actionQuery, $organization->id, [
                         'skip_semantic_action_matching' => false,
+                        'intent_result' => $intentResult,
                     ]);
                     if (($actionResult['type'] ?? '') === 'action_executed'
                         && ($actionResult['result']['success'] ?? false)) {
@@ -1297,7 +1407,7 @@ class WidgetController
             
             $searchResults = null;
             $anchoredEntityResults = [];
-            if (!$canReusePreviousContext && !$liveData && !$skipFollowUpRetrieval) {
+            if (!$canReusePreviousContext && !$liveData && !$skipFollowUpRetrieval && $allowsKnowledgeRetrieval) {
                 $routeSignals = is_array($routeAnalysis['signals'] ?? null) ? $routeAnalysis['signals'] : [];
                 $isPureShopifyProductRoute = $hasShopifyData
                     && (bool) ($routeAnalysis['requires_product_resolution'] ?? false)
@@ -1503,7 +1613,7 @@ class WidgetController
                     }
                 }
 
-                if ($this->isPolicySupportQuestion((string) $message) && $maxResultScore <= 0.0) {
+                if ($isPolicySupportIntent && $maxResultScore <= 0.0) {
                     $orderedResults = [];
                 }
                 
@@ -1587,7 +1697,9 @@ class WidgetController
                 }
             }
 
-            $directCatalogContext = $this->buildDirectCatalogMatchContext($organization, (string) $searchQuery);
+            $directCatalogContext = $allowsKnowledgeRetrieval
+                ? $this->buildDirectCatalogMatchContext($organization, (string) $searchQuery)
+                : '';
             if ($directCatalogContext !== '') {
                 $context .= ($context !== '' ? "\n" : '') . $directCatalogContext . "\n";
             }
@@ -1610,7 +1722,11 @@ class WidgetController
                 (string) $searchQuery,
                 $orderedResults
             );
-            if ($catalogBudgetResponse !== null) {
+            if ($catalogBudgetResponse !== null && $this->queryUnderstandingIntentMatches(
+                $queryUnderstanding,
+                ['product_search', 'pricing'],
+                true
+            )) {
                 Log::info('Using organization catalog budget response (chat)', [
                     'org_id' => $organization->id,
                     'org_slug' => $organization->slug,
@@ -1665,7 +1781,10 @@ class WidgetController
                 (string) $searchQuery,
                 $organization
             );
-            if (!$deferKnowledgeShortcutsToModel && $deterministicCatalogResponse !== null) {
+            if (!$deferKnowledgeShortcutsToModel
+                && $deterministicCatalogResponse !== null
+                && $this->queryUnderstandingIntentMatches($queryUnderstanding, ['product_search', 'pricing'], true)
+            ) {
                 Log::info('Using deterministic catalog response (chat)', [
                     'org_id' => $organization->id,
                     'org_slug' => $organization->slug,
@@ -1716,8 +1835,11 @@ class WidgetController
             $orgPhone = $organization->contact_phone ?? null;
             $orgDesc  = $organization->description ? trim($this->htmlToPlainWithLinks($organization->description)) : null;
 
-            $isPricingLikeQuery = (($intentResult['intent'] ?? null) === 'pricing')
-                || (bool) preg_match('/\b(subscription|subscriptions|plan|plans|pricing|price|cost|package|packages|monthly|yearly|corporate|enterprise|business)\b/i', (string) $message);
+            $isPricingLikeQuery = $this->queryUnderstandingIntentMatches(
+                $queryUnderstanding,
+                ['pricing'],
+                (bool) preg_match('/\b(subscription|subscriptions|plan|plans|pricing|price|cost|package|packages|monthly|yearly|corporate|enterprise|business)\b/i', (string) $message)
+            );
             if ($isPricingLikeQuery) {
                 $pricingContext = $this->buildPricingContext($organization);
                 if ($pricingContext !== '') {
@@ -1777,7 +1899,7 @@ class WidgetController
                 (string) $message,
                 $organization
             );
-            if ($deterministicPricingPlanResponse !== null && !$hasShopifyData) {
+            if ($isPricingLikeQuery && $deterministicPricingPlanResponse !== null && !$hasShopifyData) {
                 $conversation = $this->saveConversationToDatabase(
                     $organization,
                     $sessionId,
@@ -1815,7 +1937,7 @@ class WidgetController
                 ])->header('X-Robots-Tag', 'noindex, nofollow');
             }
 
-            if ($this->isPolicySupportQuestion((string) $message)
+            if ($isPolicySupportIntent
                 && empty($shopifyContext)
                 && isset($maxResultScore)
                 && $maxResultScore <= 0.0
@@ -1849,12 +1971,17 @@ class WidgetController
                 ? (string) $searchQuery
                 : (trim($messageForInference) !== '' ? (string) $messageForInference : (string) $message);
 
-            $exactFaqMatch = $this->getExactFaqMatchResponse(
-                $searchResults,
-                $organization,
-                $faqMatchMessage
-            );
-            $branchFaqMatch = $this->getFunnelBranchFaqMatchResponse($organization, $pendingFollowUpState, (string) $message);
+            $exactFaqMatch = $allowsKnowledgeRetrieval
+                ? $this->getExactFaqMatchResponse(
+                    $searchResults,
+                    $organization,
+                    $faqMatchMessage,
+                    $intentResult
+                )
+                : null;
+            $branchFaqMatch = $allowsKnowledgeRetrieval
+                ? $this->getFunnelBranchFaqMatchResponse($organization, $pendingFollowUpState, (string) $message)
+                : null;
             $matchedKnowledgeContext = '';
             if ($exactFaqMatch) {
                 $matchedKnowledgeContext .= $this->buildFaqMatchKnowledgeContext('Exact FAQ candidate', $exactFaqMatch);
@@ -1898,7 +2025,7 @@ class WidgetController
                     // Products returned are a general catalog, not a match for what was asked.
                     // Instruct LLM to clarify rather than list unrelated products.
                     $finalContext = "LIVE STORE DATA (general catalog — the specific product requested was NOT found):\n\n" . $shopifyContext . "\n\n";
-                    $finalContext .= "INSTRUCTION: The customer asked for a product we don't appear to carry. Politely confirm you don't have that specific item, and ask if they'd like to see what the store does offer, or if they can clarify what they need.\n\n";
+                    $finalContext .= "INSTRUCTION: A catalog search did not find an exact match. This does not prove the store does not carry the item. Only discuss this result if the current user request is actually about a product. Say you could not find an exact match and ask for its name or SKU; do not list unrelated catalog items. For support or handoff requests, address that request instead.\n\n";
                 } else {
                     $finalContext = "LIVE STORE DATA (use this as your primary source):\n\n" . $shopifyContext . "\n\n";
                 }
@@ -1949,7 +2076,7 @@ class WidgetController
                 $exactFaqMatch = null;
             }
 
-            if (!$deferKnowledgeShortcutsToModel && $this->isPolicySupportQuestion((string) $message) && !$hasVerifiedKnowledgeContext && !$allowNoContextInstructionalResponse) {
+            if (!$deferKnowledgeShortcutsToModel && $isPolicySupportIntent && !$hasVerifiedKnowledgeContext && !$allowNoContextInstructionalResponse) {
                 $safeResponse = $this->buildPolicySupportUnavailableResponse($organization, (string) $message);
 
                 $conversation = $this->saveConversationToDatabase(
@@ -2100,7 +2227,11 @@ class WidgetController
                 ])->header('X-Robots-Tag', 'noindex, nofollow');
             }
 
-            if ($this->isContactQuery((string) $message)) {
+            if ($this->queryUnderstandingIntentMatches(
+                $queryUnderstanding,
+                ['contact'],
+                $this->isContactQuery((string) $message)
+            )) {
                 $contactResponse = $this->buildDeterministicContactQueryResponse($organization, (string) $message, $searchResults ?? null);
 
                 $conversation = $this->saveConversationToDatabase(
@@ -2369,12 +2500,18 @@ class WidgetController
 
                 $finalFaqResponse = $this->decodeHtmlEntitiesRecursively($paraphrasedResponse ?: $directResponse);
                 $faqResponseBeforeContactSanitization = $finalFaqResponse;
-                $finalFaqResponse = $this->enforceOfficialContacts(
-                    $finalFaqResponse,
-                    $organization->contact_email ?? null,
-                    $organization->contact_phone ?? null,
-                    $organization->website ?: config('app.url')
+                $preserveFaqContacts = $this->organizationWidgetBehaviors->shouldPreserveFaqContacts(
+                    $organization,
+                    $exactFaqMatch
                 );
+                if (!$preserveFaqContacts) {
+                    $finalFaqResponse = $this->enforceOfficialContacts(
+                        $finalFaqResponse,
+                        $organization->contact_email ?? null,
+                        $organization->contact_phone ?? null,
+                        $organization->website ?: config('app.url')
+                    );
+                }
                 $faqContactsSanitized = $finalFaqResponse !== $faqResponseBeforeContactSanitization;
 
                 $faqFollowUp = $this->faqFollowUpService->getFollowUpText(
@@ -2454,6 +2591,7 @@ class WidgetController
                     'faq_paraphrase_model' => $paraphraseModel,
                     'faq_paraphrase_elapsed_ms' => $paraphraseElapsedMs,
                     'faq_paraphrase_skipped' => $skipParaphrase,
+                    'faq_contacts_preserved' => $preserveFaqContacts,
                     'faq_contacts_sanitized' => $faqContactsSanitized,
                     'faq_contact_drift' => array_filter([
                         'added_emails' => $contactDrift['added_emails'] ?? [],
@@ -2652,6 +2790,7 @@ class WidgetController
                 && trim((string) $context) === ''
                 && empty($shopifyContext)
                 && !$this->isContactQuery($message)
+                && !$this->hasAuthoritativeQueryUnderstanding($queryUnderstanding)
                 && !$deferKnowledgeShortcutsToModel) {
                 $shortResponse = $this->isPromoQuery($message)
                     && !$this->organizationWidgetBehaviors->shouldSuppressPromotionResponse($organization, (string) $message)
@@ -2812,7 +2951,7 @@ class WidgetController
                     $lowRelevanceWarning = '';
                 }
 
-                $shouldUsePolicySupportFallback = $this->isPolicySupportQuestion((string) $message)
+                $shouldUsePolicySupportFallback = $isPolicySupportIntent
                     && !$this->isContactQuery($message)
                     && empty($shopifyContext)
                     && trim((string) $context) === '';
@@ -2910,6 +3049,7 @@ class WidgetController
                 $systemPrompt .= "Be concise. Use well-formatted responses with clear structure: bold key terms, bullet points for lists, separate lines for each detail. If the answer is not in the provided context, say so and provide official contact details. Ask a clarifying question only when the user's current message is too ambiguous to identify what they mean. ";
                 $systemPrompt .= "Always ground factual answers in CURRENT CONTEXT. Use PRIOR HISTORY only to resolve references or maintain continuity. ";
                 $systemPrompt .= "Treat CURRENT CONTEXT as evidence, not as a script to repeat. Answer the user's exact qualifier. If the user says they already completed a suggested step, or that an option is missing/not visible, do not repeat that step as the solution. If the answer is unsupported, say only that we do not have enough verified information and offer the official contact route. Never mention CURRENT CONTEXT, context verification, retrieval, candidate context, or internal checks to the user. ";
+                $systemPrompt .= $this->buildUserFacingAnswerHygieneInstruction() . ' ';
                 $systemPrompt .= "CRITICAL: NEVER invent or assume URLs, phone numbers, email addresses, prices, or factual details not explicitly stated in this system prompt or CURRENT CONTEXT. ";
                 $systemPrompt .= "STRICT KNOWLEDGE BASE POLICY: Only confirm that a test, service, product, or feature is offered if it is EXPLICITLY listed BY NAME in CURRENT CONTEXT. NEVER infer that because a related or parent service is available (e.g., MRI), a specific variant or sub-procedure (e.g., MR Enterography, MR Arthrography) is also available. If the exact item the user asked about is NOT present by name in CURRENT CONTEXT, respond: 'I don't have specific information about [item name] in our knowledge base. For further details, please contact us at [contact info].' Do NOT speculate, infer, or expand beyond what is explicitly stated. ";
                 $systemPrompt .= "NO-CONTEXT POLICY GUIDANCE: If the user asks about shipping, delivery, returns, refunds, exchanges, cancellation, warranty, or support and CURRENT CONTEXT is empty or not relevant, give one short sentence of general guidance first, clearly framed as general guidance rather than our verified policy, then explain that our specific verified details are not available here and include official contact details. Do NOT give exact timelines, fees, approval outcomes, or guarantees unless they are explicitly present in CURRENT CONTEXT. ";
@@ -2950,7 +3090,8 @@ class WidgetController
                 $isRelatedFollowUp
             );
             Log::info('Widget LLM context prepared', [
-                'org_id' => $orgId,
+                'org_id' => $organization->id,
+                'requested_org' => $orgId,
                 'session_id' => $sessionId,
                 'system_prompt_preview' => substr((string) $systemPrompt, 0, 600) . '...',
                 'context_length' => strlen((string) $finalContext),
@@ -3052,34 +3193,30 @@ class WidgetController
                 $rawResponseText = $aiResponse['message']['content'];
                 $responseText = $rawResponseText;
 
-                // Shopify responses contain live order data (tracking numbers, status, etc.)
-                // built directly from the Shopify API at request time. Skip envelope extraction
-                // entirely — it can trigger a second LLM call that regenerates the response
-                // from conversation history, replacing the correct tracking number with a
-                // stale one from a previous query in the same session.
-                if (!$hasShopifyData) {
-                    $envelope = $this->extractOneCallEnvelope((string) $rawResponseText);
-                    if (is_array($envelope)) {
+                // Always do the safe local envelope parse. For live Shopify data,
+                // skip only the LLM-based repair retry because a second generation
+                // could replace fresh facts with stale conversation history.
+                $envelope = $this->extractOneCallEnvelope((string) $rawResponseText);
+                if (is_array($envelope)) {
+                    $oneCallEnvelopeParseOk = true;
+                    $responseText = (string) ($envelope['response'] ?? $responseText);
+                    $structuredFollowUpState = $envelope['structured_state'] ?? null;
+                    $oneCallEnvelopeUsed = is_array($structuredFollowUpState) && !empty($structuredFollowUpState);
+                } elseif (!$hasShopifyData) {
+                    $oneCallEnvelopeRetryAttempted = true;
+                    $retryEnvelope = $this->retryStrictEnvelopeExtraction(
+                        (string) $rawResponseText,
+                        (string) $message,
+                        $organization,
+                        (int) $organization->id,
+                        $aiProvider
+                    );
+                    if (is_array($retryEnvelope)) {
+                        $oneCallEnvelopeRetrySucceeded = true;
                         $oneCallEnvelopeParseOk = true;
-                        $responseText = (string) ($envelope['response'] ?? $responseText);
-                        $structuredFollowUpState = $envelope['structured_state'] ?? null;
+                        $responseText = (string) ($retryEnvelope['response'] ?? $responseText);
+                        $structuredFollowUpState = $retryEnvelope['structured_state'] ?? null;
                         $oneCallEnvelopeUsed = is_array($structuredFollowUpState) && !empty($structuredFollowUpState);
-                    } else {
-                        $oneCallEnvelopeRetryAttempted = true;
-                        $retryEnvelope = $this->retryStrictEnvelopeExtraction(
-                            (string) $rawResponseText,
-                            (string) $message,
-                            $organization,
-                            (int) $organization->id,
-                            $aiProvider
-                        );
-                        if (is_array($retryEnvelope)) {
-                            $oneCallEnvelopeRetrySucceeded = true;
-                            $oneCallEnvelopeParseOk = true;
-                            $responseText = (string) ($retryEnvelope['response'] ?? $responseText);
-                            $structuredFollowUpState = $retryEnvelope['structured_state'] ?? null;
-                            $oneCallEnvelopeUsed = is_array($structuredFollowUpState) && !empty($structuredFollowUpState);
-                        }
                     }
                 }
             }
@@ -3089,7 +3226,8 @@ class WidgetController
                 && $this->looksLikeVisibleReasoningLeak((string) $responseText)
             ) {
                 Log::warning('Visible reasoning leaked from widget reasoning model; retrying with fallback model', [
-                    'org_id' => $orgId,
+                    'org_id' => $organization->id,
+                    'requested_org' => $orgId,
                     'session_id' => $sessionId,
                     'model' => $model,
                 ]);
@@ -3145,11 +3283,12 @@ class WidgetController
 
             // Normalize and sanitize AI response to plain text with clean URLs (no HTML)
             Log::info('Widget AI raw response', [
-                'org_id' => $orgId,
+                'org_id' => $organization->id,
+                'requested_org' => $orgId,
                 'session_id' => $sessionId,
                 'raw_ai_response_preview' => substr((string) $rawResponseText, 0, 300) . '...',
             ]);
-            if (!empty($hasShopifyData)) {
+            if (is_array($shopifyData) && (($shopifyData['success'] ?? false) === true)) {
                 $structuredShopifyPolicyResponse = $this->buildStructuredShopifyPolicyResponse(
                     (string) $message,
                     $shopifyData,
@@ -3168,21 +3307,26 @@ class WidgetController
                         if ($structuredShopifyLinkResponse !== null) {
                             $responseText = $structuredShopifyLinkResponse;
                         } else {
-                            $structuredShopifyAvailabilityResponse = $this->buildStructuredShopifyAvailabilityResponse((string) $message, $shopifyData);
-                            if ($structuredShopifyAvailabilityResponse !== null) {
-                                $responseText = $structuredShopifyAvailabilityResponse;
+                            $structuredShopifyExactSkuResponse = $this->buildStructuredShopifyExactSkuResponse((string) $message, $shopifyData, $organization);
+                            if ($structuredShopifyExactSkuResponse !== null) {
+                                $responseText = $structuredShopifyExactSkuResponse;
                             } else {
-                                $structuredShopifyMismatchResponse = $this->buildStructuredShopifySpecificMatchClarificationResponse((string) $message, $shopifyData, $organization);
-                                if ($structuredShopifyMismatchResponse !== null) {
-                                    $responseText = $structuredShopifyMismatchResponse;
+                                $structuredShopifyAvailabilityResponse = $this->buildStructuredShopifyAvailabilityResponse((string) $message, $shopifyData);
+                                if ($structuredShopifyAvailabilityResponse !== null) {
+                                    $responseText = $structuredShopifyAvailabilityResponse;
                                 } else {
-                                    $structuredShopifyOrderResponse = $this->buildStructuredShopifyOrderResponse($shopifyData);
-                                    if ($structuredShopifyOrderResponse !== null) {
-                                        $responseText = $structuredShopifyOrderResponse;
+                                    $structuredShopifyMismatchResponse = $this->buildStructuredShopifySpecificMatchClarificationResponse((string) $message, $shopifyData, $organization);
+                                    if ($structuredShopifyMismatchResponse !== null) {
+                                        $responseText = $structuredShopifyMismatchResponse;
                                     } else {
-                                        $structuredShopifyProductResponse = $this->buildStructuredShopifyProductResponse((string) $message, $shopifyData);
-                                        if ($structuredShopifyProductResponse !== null) {
-                                            $responseText = $structuredShopifyProductResponse;
+                                        $structuredShopifyOrderResponse = $this->buildStructuredShopifyOrderResponse($shopifyData);
+                                        if ($structuredShopifyOrderResponse !== null) {
+                                            $responseText = $structuredShopifyOrderResponse;
+                                        } else {
+                                            $structuredShopifyProductResponse = $this->buildStructuredShopifyProductResponse((string) $message, $shopifyData);
+                                            if ($structuredShopifyProductResponse !== null) {
+                                                $responseText = $structuredShopifyProductResponse;
+                                            }
                                         }
                                     }
                                 }
@@ -3193,6 +3337,7 @@ class WidgetController
                 $responseText = $this->normalizeShopifyResponseText($responseText);
             }
             $structuredPromotionResponse = $this->organizationWidgetBehaviors->shouldSuppressPromotionResponse($organization, (string) $message)
+                || !$this->queryUnderstandingIntentMatches($queryUnderstanding, ['promotion'], true)
                 ? null
                 : $this->buildStructuredPromotionResponse(
                     (string) $message,
@@ -3228,15 +3373,23 @@ class WidgetController
             // Enforce official contacts only (no hallucinated emails/phones)
             $responseTextBefore = $responseText;
             if (empty($hasShopifyData)) {
+                $trustedFaqPhones = $this->organizationWidgetBehaviors->shouldPreserveFaqContacts(
+                    $organization,
+                    $exactFaqMatch ?? null
+                )
+                    ? $this->extractPhoneNumbersFromText((string) ($exactFaqMatch['response'] ?? ''))
+                    : [];
                 $responseText = $this->enforceOfficialContacts(
                     $responseText,
                     $orgEmail,
                     $orgPhone,
-                    $orgWebsite
+                    $orgWebsite,
+                    $trustedFaqPhones
                 );
                 if ($responseText !== $responseTextBefore) {
                     Log::info('Widget response contacts sanitized', [
-                        'org_id' => $orgId,
+                        'org_id' => $organization->id,
+                        'requested_org' => $orgId,
                         'session_id' => $sessionId,
                         'had_changes' => true
                     ]);
@@ -3259,15 +3412,31 @@ class WidgetController
             $responseText = $this->sanitizeContradictoryAvailabilityClaims($responseText);
             $responseText = $this->stripInternalEnvelopeMetadata($responseText);
             $responseText = $this->stripUnsupportedAlternativeContextOffer($responseText);
+            $responseText = $this->stripUserFacingInternalDecisionLanguage($responseText);
             $responseText = $this->stripLeadingEchoedUserMessage($responseText, (string) $message);
             $responseText = $this->stripTrailingProactiveFollowUpPrompt($responseText);
             if ($this->looksLikeVisibleReasoningLeak($responseText)) {
                 Log::warning('Widget response replaced after visible internal reasoning leak', [
-                    'org_id' => $orgId,
+                    'org_id' => $organization->id,
+                    'requested_org' => $orgId,
                     'session_id' => $sessionId,
                     'response_preview' => substr($responseText, 0, 300),
                 ]);
                 $responseText = $this->buildInternalReasoningLeakFallbackResponse($organization, (string) $message);
+                $structuredFollowUpState = null;
+            }
+            $answerAlignment = $this->applyFinalAnswerAlignmentGate(
+                $organization,
+                (string) $message,
+                $intentResult,
+                $this->buildFinalAnswerVerifiedContext($organization, (string) ($finalContext ?? '')),
+                $responseText,
+                is_array($routeAnalysis ?? null) ? $routeAnalysis : [],
+                (string) $sessionId
+            );
+            $responseText = $this->normalizeAiResponse((string) $answerAlignment['response']);
+            if (($answerAlignment['validated'] ?? false) && ($answerAlignment['status'] ?? 'pass') !== 'pass') {
+                $hallucinationBlocked = true;
                 $structuredFollowUpState = null;
             }
             if (!$this->responseHasQuestion($responseText)) {
@@ -3280,7 +3449,8 @@ class WidgetController
 
             // Detailed logging for debugging
             Log::info('Widget AI Response Debug', [
-                'org_id' => $orgId,
+                'org_id' => $organization->id,
+                'requested_org' => $orgId,
                 'session_id' => $sessionId,
                 'user_message' => $message,
                 'llm_elapsed_ms' => $llmElapsedMs,
@@ -3427,7 +3597,8 @@ class WidgetController
 
             // Log the conversation for analytics
             Log::info('Widget chat', [
-                'org_id' => $orgId,
+                'org_id' => $organization->id,
+                'requested_org' => $orgId,
                 'session_id' => $sessionId,
                 'message' => $message,
                 'response' => $responseText,
@@ -3474,8 +3645,6 @@ class WidgetController
             return response()->json(['error' => 'Organization not found or inactive'], 404);
         }
 
-        $this->primeFollowUpTranslationMap($organization);
-
         if (!$this->isWidgetRequestAllowedForOrganization($organization, $request)) {
             return response()->json(['error' => 'Widget request origin is not allowed for this organization'], 403);
         }
@@ -3492,11 +3661,21 @@ class WidgetController
         }
         $userInfo = $request->input('user_info', []);
         $visitorInfo = $request->input('visitor_info', []);
+
+        $organization = $this->resolveIncomingWidgetOrganization(
+            $organization,
+            $message,
+            $sessionId,
+            $request
+        );
+        $this->primeFollowUpTranslationMap($organization);
+
         $allUserInfo = array_merge($userInfo, $visitorInfo);
-        $country = $request->input('country') ?? ($allUserInfo['country'] ?? null);
-        $region = $request->input('region') ?? ($allUserInfo['region'] ?? null);
-        $location = $request->input('location') ?? ($allUserInfo['location'] ?? null);
-        $city = $request->input('city') ?? ($allUserInfo['city'] ?? null);
+        $resolvedLocation = $this->resolveWidgetLocationInfo($request, $allUserInfo);
+        $country = $resolvedLocation['country'] ?? null;
+        $region = $resolvedLocation['region'] ?? null;
+        $location = $resolvedLocation['location'] ?? null;
+        $city = $resolvedLocation['city'] ?? null;
         $sessionMetadata = $this->buildLeadSessionMetadata($request, $allUserInfo);
 
         $settings = $organization->settings ?? [];
@@ -3528,7 +3707,7 @@ class WidgetController
             (string) $message,
             (string) $responseLanguage
         );
-        $messageForInference = $inferenceInput['inference_query'];
+        $messageForInference = $this->stripWidgetTestingPrefix((string) $inferenceInput['inference_query']);
         $languagePromptInstruction = $inferenceInput['prompt_instruction'];
         $allowNoContextInstructionalResponse = $this->shouldAllowNoContextInstructionalResponse(
             (string) $message,
@@ -3541,67 +3720,14 @@ class WidgetController
             : ChatConversation::where('conversation_id', $sessionId)
                 ->where('organization_id', $organization->id)
                 ->first();
-
-        if ($this->isNumericOnlyMessage($message) && !$this->shouldBypassNumericGuard($existingConversation)) {
-            $clarifyResponse = $this->buildClarifyNumberResponse();
-
-            $conversation = $this->saveConversationToDatabase(
+        if (! $existingConversation) {
+            $existingConversation = $this->startWidgetConversation(
                 $organization,
                 $sessionId,
-                $message,
-                $clarifyResponse,
                 $allUserInfo,
-                compact('country', 'region', 'location', 'city'),
-                null
+                compact('country', 'region', 'location', 'city')
             );
-
-            $this->logIntentAnalytics(
-                $organization->id,
-                $sessionId,
-                null,
-                $request,
-                compact('country', 'region', 'location', 'city'),
-                $sessionMetadata
-            );
-
-            if ($this->isUnansweredResponse($clarifyResponse)) {
-                $this->logUnansweredQuestion(
-                    $organization->id,
-                    $sessionId,
-                    $message,
-                    $clarifyResponse,
-                    $request,
-                    compact('country', 'region', 'location', 'city'),
-                    $sessionMetadata
-                );
-            }
-
-            if ($conversation) {
-                $this->handleEscalationIfNeeded(
-                    $conversation,
-                    $message,
-                    $clarifyResponse,
-                    null,
-                    $request,
-                    $sessionMetadata
-                );
-            }
-
-            return response()->stream(function () use ($clarifyResponse) {
-                $this->initStreamOutput();
-                echo "data: " . json_encode(['content' => $clarifyResponse, 'done' => true]) . "\n\n";
-                $this->streamFlush();
-            }, 200, [
-                'Content-Type' => 'text/event-stream',
-                'Cache-Control' => 'no-cache',
-                'X-Accel-Buffering' => 'no',
-                'X-Robots-Tag' => 'noindex, nofollow'
-            ]);
         }
-
-        $existingConversation = ChatConversation::where('conversation_id', $sessionId)
-            ->where('organization_id', $organization->id)
-            ->first();
 
         if ($existingConversation && in_array($existingConversation->agent_status, ['agent_assigned', 'agent_active'], true)) {
             $handoffText = 'A human agent is reviewing your message and will reply shortly.';
@@ -3634,45 +3760,11 @@ class WidgetController
             ]);
         }
 
-        $humanRequestReason = $this->getEscalationReason($messageForInference, '', null);
-        $isWithinHours = $this->isWithinBusinessHours($organization);
-        if ($humanRequestReason === 'user_requested_human' && $isWithinHours === false) {
-            $handoffText = $this->buildHandoffMessage($organization);
-            if ($handoffText === '') {
-                $handoffText = 'A human agent will review your message and reply as soon as possible.';
-            }
-
-            $conversation = $this->saveConversationToDatabase(
-                $organization,
-                $sessionId,
-                $message,
-                $handoffText,
-                $allUserInfo,
-                compact('country', 'region', 'location', 'city'),
-                null
-            );
-
-            $this->logIntentAnalytics(
-                $organization->id,
-                $sessionId,
-                null,
-                $request,
-                compact('country', 'region', 'location', 'city'),
-                $sessionMetadata
-            );
-
-            if ($conversation) {
-                $this->handleEscalationIfNeeded(
-                    $conversation,
-                    $message,
-                    $handoffText,
-                    null,
-                    $request,
-                    $sessionMetadata,
-                    $humanRequestReason
-                );
-            }
-
+        $handoffText = $this->respondToHumanRequest(
+            $organization, (string) $sessionId, (string) $message, (string) $messageForInference,
+            $allUserInfo, compact('country', 'region', 'location', 'city'), $request, $sessionMetadata
+        );
+        if ($handoffText !== null) {
             return response()->stream(function () use ($handoffText) {
                 $this->initStreamOutput();
                 echo "data: " . json_encode(['content' => $handoffText, 'done' => true]) . "\n\n";
@@ -3736,6 +3828,40 @@ class WidgetController
 
         return response()->stream(function () use ($organization, $message, $messageForInference, $languagePromptInstruction, $allowNoContextInstructionalResponse, $sessionId, $request, $allUserInfo, $country, $region, $location, $city, $sessionMetadata, $verifiedOnly, $responseTone, $responseLanguage, $rulePolicy, $pendingFollowUpState, $deferKnowledgeShortcutsToModel) {
             $this->initStreamOutput();
+
+            if ($this->isGreetingOnlyMessage((string) $message)) {
+                $greetingResponse = $this->buildSimpleGreetingResponse($organization);
+                echo "data: " . json_encode(['content' => $greetingResponse, 'done' => true]) . "\n\n";
+                $this->streamFlush();
+
+                $this->saveConversationToDatabase(
+                    $organization,
+                    $sessionId,
+                    $message,
+                    $greetingResponse,
+                    $allUserInfo,
+                    compact('country', 'region', 'location', 'city'),
+                    ['intent' => 'greeting', 'confidence' => 1.0, 'method' => 'deterministic']
+                );
+                return;
+            }
+
+            if ($this->isExplicitServiceDecline((string) $message)) {
+                $declineResponse = $this->buildServiceDeclineResponse((string) $message);
+                echo "data: " . json_encode(['content' => $declineResponse, 'done' => true]) . "\n\n";
+                $this->streamFlush();
+
+                $this->saveConversationToDatabase(
+                    $organization,
+                    $sessionId,
+                    $message,
+                    $declineResponse,
+                    $allUserInfo,
+                    compact('country', 'region', 'location', 'city'),
+                    ['intent' => 'conversation_end', 'confidence' => 1.0, 'method' => 'deterministic']
+                );
+                return;
+            }
             
             $lastAssistantMessageForEnding = $this->getLastAssistantMessage($organization, $sessionId);
             $lastAssistantAskedQuestionForEnding = is_string($lastAssistantMessageForEnding)
@@ -3843,6 +3969,15 @@ class WidgetController
                         ['conversation_history' => $conversationHistoryForUnderstanding]
                     );
                 }
+                $handoffText = $this->respondToHumanRequest(
+                    $organization, (string) $sessionId, (string) $message, (string) $messageForInference,
+                    $allUserInfo, compact('country', 'region', 'location', 'city'), $request, $sessionMetadata, $queryUnderstanding
+                );
+                if ($handoffText !== null) {
+                    echo "data: " . json_encode(['content' => $handoffText, 'done' => true]) . "\n\n";
+                    $this->streamFlush();
+                    return;
+                }
                 if (is_array($queryUnderstanding)) {
                     $this->mergeDebugExtra([
                         'query_understanding' => [
@@ -3856,6 +3991,12 @@ class WidgetController
                         ],
                     ]);
                 }
+                $isPolicySupportIntent = $this->queryUnderstandingIntentMatches(
+                    $queryUnderstanding,
+                    ['support', 'policy'],
+                    $this->isPolicySupportQuestion((string) $message)
+                );
+                $allowsKnowledgeRetrieval = $this->queryUnderstandingAllowsKnowledgeRetrieval($queryUnderstanding);
 
                 $lastAssistantMessage = $this->getLastAssistantMessage($organization, $sessionId);
                 $lastAssistantAskedQuestion = is_string($lastAssistantMessage)
@@ -3946,6 +4087,10 @@ class WidgetController
                     );
                 }
 
+                if (!$allowsKnowledgeRetrieval && !$this->queryUnderstandingAllowsShopifyLookup($queryUnderstanding)) {
+                    $canReusePreviousContext = false;
+                }
+
                 $actionQuery = $this->queryUnderstandingSearchQuery($queryUnderstanding, (string) $messageForInference);
                 if ($this->isPricingFollowUp($messageForInference)) {
                     $previousMessage = $this->getLastUserMessageForSession($organization->id, $sessionId);
@@ -3967,6 +4112,9 @@ class WidgetController
                 } else {
                     $actionResult = $actionService->processQuery($actionQuery, $organization->id, [
                         'skip_semantic_action_matching' => false,
+                        'intent_result' => is_array($queryUnderstanding)
+                            ? $this->intentResultFromQueryUnderstanding($queryUnderstanding)
+                            : null,
                     ]);
                 }
                 $intentResult = $actionResult['intent'] ?? null;
@@ -3988,8 +4136,11 @@ class WidgetController
                 $context = '';
                 $liveData = null;
                 $isPricingIntent = ($intentResult['intent'] ?? null) === 'pricing';
-                $isPricingLikeQuery = $isPricingIntent
-                    || (bool) preg_match('/\b(subscription|subscriptions|plan|plans|pricing|price|cost|package|packages|monthly|yearly|corporate|enterprise|business)\b/i', (string) $message);
+                $isPricingLikeQuery = $this->queryUnderstandingIntentMatches(
+                    $queryUnderstanding,
+                    ['pricing'],
+                    $isPricingIntent || (bool) preg_match('/\b(subscription|subscriptions|plan|plans|pricing|price|cost|package|packages|monthly|yearly|corporate|enterprise|business)\b/i', (string) $message)
+                );
                 $searchResults = null;
                 $resultsForPayloadCache = [];
                 
@@ -4035,7 +4186,7 @@ class WidgetController
                             'query' => $searchQuery,
                             'payload_count' => count($resultsForPayloadCache),
                         ]);
-                    } elseif (!$skipFollowUpRetrieval) {
+                    } elseif (!$skipFollowUpRetrieval && $allowsKnowledgeRetrieval) {
                         $anchoredEntityResults = $this->resolveEntityAnchoredResults(
                             $organization,
                             (string) $searchQuery
@@ -4070,7 +4221,7 @@ class WidgetController
                                 $resultsForPayloadCache = $anchoredEntityResults;
                             }
 
-                            if ($this->isPolicySupportQuestion((string) $message)) {
+                            if ($isPolicySupportIntent) {
                                 $policyMaxResultScore = 0.0;
                                 foreach ($searchResults['results'] as $_streamResult) {
                                     $policyMaxResultScore = max($policyMaxResultScore, (float) ($_streamResult['score'] ?? 0));
@@ -4131,12 +4282,15 @@ class WidgetController
                     if ($catalogSearchQuery === '') {
                         $catalogSearchQuery = (string) $searchQuery;
                     }
-                    $directCatalogContext = $this->buildDirectCatalogMatchContext($organization, $catalogSearchQuery);
+                    $directCatalogContext = $allowsKnowledgeRetrieval
+                        ? $this->buildDirectCatalogMatchContext($organization, $catalogSearchQuery)
+                        : '';
                     if ($directCatalogContext !== '') {
                         $context .= "\n" . $directCatalogContext . "\n";
                     }
 
-                    $entityFocusedQuery = $this->isEntityFocusedCatalogQuery((string) $searchQuery);
+                    $entityFocusedQuery = $allowsKnowledgeRetrieval
+                        && $this->isEntityFocusedCatalogQuery((string) $searchQuery);
                     if ($entityFocusedQuery && empty($resultsForPayloadCache) && trim($directCatalogContext) === '') {
                         Log::info('Entity-focused query had low retrieval confidence; sending clarification fallback (stream)', [
                             'org_id' => $organization->id,
@@ -4145,7 +4299,7 @@ class WidgetController
                             'query' => $searchQuery,
                         ]);
 
-                        $clarificationResponse = $this->isPolicySupportQuestion((string) $message)
+                        $clarificationResponse = $isPolicySupportIntent
                             ? $this->buildPolicySupportUnavailableResponse($organization, (string) $message)
                             : $this->buildEntityClarificationResponse((string) $message);
                         echo "data: " . json_encode(['content' => $clarificationResponse, 'done' => true]) . "\n\n";
@@ -4214,7 +4368,11 @@ class WidgetController
                     (string) $searchQuery,
                     $resultsForPayloadCache
                 );
-                if ($catalogBudgetResponse !== null) {
+                if ($catalogBudgetResponse !== null && $this->queryUnderstandingIntentMatches(
+                    $queryUnderstanding,
+                    ['product_search', 'pricing'],
+                    true
+                )) {
                     Log::info('Using organization catalog budget response (stream)', [
                         'org_id' => $organization->id,
                         'org_slug' => $organization->slug,
@@ -4268,7 +4426,10 @@ class WidgetController
                     (string) $searchQuery,
                     $organization
                 );
-                if (!$deferKnowledgeShortcutsToModel && $deterministicCatalogResponse !== null) {
+                if (!$deferKnowledgeShortcutsToModel
+                    && $deterministicCatalogResponse !== null
+                    && $this->queryUnderstandingIntentMatches($queryUnderstanding, ['product_search', 'pricing'], true)
+                ) {
                     Log::info('Using deterministic catalog response (stream)', [
                         'org_id' => $organization->id,
                         'org_slug' => $organization->slug,
@@ -4376,6 +4537,51 @@ class WidgetController
                     }
                 }
 
+                if (!$hasShopifyData) {
+                    $deterministicPricingPlanResponse = $this->buildDeterministicPricingPlanResponse(
+                        $orderedResults,
+                        (string) $message,
+                        $organization
+                    );
+
+                    if ($isPricingLikeQuery && $deterministicPricingPlanResponse !== null) {
+                        echo "data: " . json_encode(['content' => $deterministicPricingPlanResponse, 'done' => true]) . "\n\n";
+                        $this->streamFlush();
+
+                        $conversation = $this->saveConversationToDatabase(
+                            $organization,
+                            $sessionId,
+                            $message,
+                            $deterministicPricingPlanResponse,
+                            $allUserInfo,
+                            compact('country', 'region', 'location', 'city'),
+                            $intentResult
+                        );
+
+                        $this->logIntentAnalytics(
+                            $organization->id,
+                            $sessionId,
+                            $intentResult,
+                            $request,
+                            compact('country', 'region', 'location', 'city'),
+                            $sessionMetadata
+                        );
+
+                        if ($conversation) {
+                            $this->handleEscalationIfNeeded(
+                                $conversation,
+                                $message,
+                                $deterministicPricingPlanResponse,
+                                $intentResult,
+                                $request,
+                                $sessionMetadata
+                            );
+                        }
+
+                        return;
+                    }
+                }
+
                 $agentContext = $this->buildAgentContext($organization->id, $sessionId);
                 if ($agentContext) {
                     $context .= "\nAgent notes:\n" . $agentContext . "\n";
@@ -4435,12 +4641,17 @@ class WidgetController
                     ? (string) $searchQuery
                     : (trim($messageForInference) !== '' ? (string) $messageForInference : (string) $message);
 
-                $exactFaqMatch = $this->getExactFaqMatchResponse(
-                    $searchResults,
-                    $organization,
-                    $streamFaqMatchMessage
-                );
-                $branchFaqMatch = $this->getFunnelBranchFaqMatchResponse($organization, $pendingFollowUpState, (string) $message);
+                $exactFaqMatch = $allowsKnowledgeRetrieval
+                    ? $this->getExactFaqMatchResponse(
+                        $searchResults,
+                        $organization,
+                        $streamFaqMatchMessage,
+                        $intentResult
+                    )
+                    : null;
+                $branchFaqMatch = $allowsKnowledgeRetrieval
+                    ? $this->getFunnelBranchFaqMatchResponse($organization, $pendingFollowUpState, (string) $message)
+                    : null;
                 $streamMatchedKnowledgeContext = '';
                 if ($exactFaqMatch) {
                     $streamMatchedKnowledgeContext .= $this->buildFaqMatchKnowledgeContext('Exact FAQ candidate', $exactFaqMatch);
@@ -4488,7 +4699,11 @@ class WidgetController
                     $exactFaqMatch = null;
                 }
 
-                if ($this->isContactQuery((string) $message)) {
+                if ($this->queryUnderstandingIntentMatches(
+                    $queryUnderstanding,
+                    ['contact'],
+                    $this->isContactQuery((string) $message)
+                )) {
                     $contactResponse = $this->buildDeterministicContactQueryResponse(
                         $organization,
                         (string) $message,
@@ -5050,6 +5265,7 @@ class WidgetController
                     && trim((string) $context) === ''
                     && !$liveData
                     && !$this->isContactQuery($message)
+                    && !$this->hasAuthoritativeQueryUnderstanding($queryUnderstanding)
                     && !$deferKnowledgeShortcutsToModel) {
                     $shortResponse = $this->isPromoQuery($message)
                         && !$this->organizationWidgetBehaviors->shouldSuppressPromotionResponse($organization, (string) $message)
@@ -5108,7 +5324,11 @@ class WidgetController
                 $orgEmail = $organization->contact_email ?? null;
                 $orgPhone = $organization->contact_phone ?? null;
 
-                if ($this->isCallbackRequest($message)) {
+                if ($this->queryUnderstandingIntentMatches(
+                    $queryUnderstanding,
+                    ['callback_request'],
+                    $this->isCallbackRequest($message)
+                )) {
                     $userPhone = $allUserInfo['phone'] ?? $allUserInfo['contact_phone'] ?? null;
                     if (!$userPhone) {
                         $userPhone = $this->extractPhoneFromMessage($message);
@@ -5162,8 +5382,11 @@ class WidgetController
                 $promotionContext = $this->buildPromotionContext($organization);
                 $supplementaryInstruction = $this->buildSupplementaryInstruction($organization);
                 $scopeInstruction = $this->buildScopeInstruction($organization);
-                $isPricingLikeStreamQuery = (($intentResult['intent'] ?? null) === 'pricing')
-                    || (bool) preg_match('/\b(subscription|subscriptions|plan|plans|pricing|price|cost|package|packages|monthly|yearly|corporate|enterprise|business)\b/i', (string) $message);
+                $isPricingLikeStreamQuery = $this->queryUnderstandingIntentMatches(
+                    $queryUnderstanding,
+                    ['pricing'],
+                    (bool) preg_match('/\b(subscription|subscriptions|plan|plans|pricing|price|cost|package|packages|monthly|yearly|corporate|enterprise|business)\b/i', (string) $message)
+                );
                 $appointmentGuardrailsEnabled = (bool) ($organization->settings['appointment_guardrails_enabled'] ?? false);
                 $isRealtimeSlotQuery = (bool) preg_match(
                     '/\b(slot|slots|book\s+(?:an\s+)?appointment|get\s+(?:an\s+)?appointment|appointment.*today|today.*appointment|same.?day|right\s+now|any.*slot|slot.*available|available.*slot|book.*today|today.*book)\b/i',
@@ -5239,7 +5462,7 @@ class WidgetController
                     }
                 }
 
-                $shouldUsePolicySupportStreamFallback = $this->isPolicySupportQuestion((string) $message)
+                $shouldUsePolicySupportStreamFallback = $isPolicySupportIntent
                     && !$this->isContactQuery($message)
                     && !$liveData
                     && trim((string) $contextForPrompt) === '';
@@ -5337,6 +5560,7 @@ class WidgetController
 
                 $systemPrompt .= "\nCRITICAL: NEVER invent or assume URLs, phone numbers, email addresses, prices, or factual details not explicitly stated in this system prompt or CURRENT CONTEXT.";
                 $systemPrompt .= "\nTreat CURRENT CONTEXT as evidence, not as a script to repeat. Answer the user's exact qualifier. If the user says they already completed a suggested step, or that an option is missing/not visible, do not repeat that step as the solution. If the answer is unsupported, say only that we do not have enough verified information and offer the official contact route. Never mention CURRENT CONTEXT, context verification, retrieval, candidate context, or internal checks to the user.";
+                $systemPrompt .= "\n" . $this->buildUserFacingAnswerHygieneInstruction();
                 $systemPrompt .= "\nSTRICT KNOWLEDGE BASE POLICY: Only confirm that a test, service, product, or feature is offered if it is EXPLICITLY listed BY NAME in CURRENT CONTEXT. NEVER infer that because a related or parent service is available (e.g., MRI), a specific variant or sub-procedure (e.g., MR Enterography) is also available. If the exact item the user asked about is NOT present by name in CURRENT CONTEXT, respond: 'I don't have specific information about [item name] in our knowledge base. For further details, please contact us at [contact info].' Do NOT speculate, infer, or expand beyond what is explicitly stated.";
                 $systemPrompt .= "\nNO-CONTEXT POLICY GUIDANCE: If the user asks about shipping, delivery, returns, refunds, exchanges, cancellation, warranty, or support and CURRENT CONTEXT is empty or not relevant, give one short sentence of general guidance first, clearly framed as general guidance rather than our verified policy, then explain that our specific verified details are not available here and include official contact details. Do NOT give exact timelines, fees, approval outcomes, or guarantees unless they are explicitly present in CURRENT CONTEXT.";
                 $systemPrompt .= "\nIf CURRENT CONTEXT includes subscription/pricing details, NEVER claim that pricing information is unavailable or not provided. Respond only with the available plans and values from CURRENT CONTEXT.";
@@ -5388,12 +5612,9 @@ class WidgetController
                     ? $this->aiAgentService->getOpenAiModelForOrganization($organization->id)
                     : $this->aiAgentService->getLlamaModelForOrganization($organization->id);
                 $isReasoningModel = $this->shouldDisableModelThinking($model);
-                $deferStreamUntilPostProcess = $isReasoningModel || $this->shouldDeferStreamUntilPostProcess(
-                    (string) $message,
-                    (string) $searchQuery,
-                    $intentResult,
-                    (string) $context
-                );
+                // Never expose partial output before the exact final response has
+                // passed post-processing and semantic alignment validation.
+                $deferStreamUntilPostProcess = true;
 
                 $streamBackendUsed = null;
                 $streamBackendAttempts = [];
@@ -5419,8 +5640,10 @@ class WidgetController
                             'model' => $model,
                             'successful' => true,
                         ];
-                        echo "data: " . json_encode(['content' => $fullResponse, 'done' => true]) . "\n\n";
-                        $this->streamFlush();
+                        if (!$deferStreamUntilPostProcess) {
+                            echo "data: " . json_encode(['content' => $fullResponse, 'done' => true]) . "\n\n";
+                            $this->streamFlush();
+                        }
                     } else {
                         $streamBackendAttempts[] = [
                             'attempt' => 'openai-primary',
@@ -5795,15 +6018,33 @@ class WidgetController
                 $finalResponse = $this->sanitizeContradictoryAvailabilityClaims($finalResponse);
                 $finalResponse = $this->stripInternalEnvelopeMetadata($finalResponse);
                 $finalResponse = $this->stripUnsupportedAlternativeContextOffer($finalResponse);
+                $finalResponse = $this->stripUserFacingInternalDecisionLanguage($finalResponse);
                 $finalResponse = $this->stripLeadingEchoedUserMessage($finalResponse, (string) $message);
                 $finalResponse = $this->stripTrailingProactiveFollowUpPrompt($finalResponse);
                 if ($this->looksLikeVisibleReasoningLeak($finalResponse)) {
                     Log::warning('Widget stream response replaced after visible internal reasoning leak', [
-                        'org_id' => $orgId,
+                        'org_id' => $organization->id,
+                        'requested_org' => $orgId,
                         'session_id' => $sessionId,
                         'response_preview' => substr($finalResponse, 0, 300),
                     ]);
                     $finalResponse = $this->buildInternalReasoningLeakFallbackResponse($organization, (string) $message);
+                    $hallucinationBlocked = true;
+                }
+                $answerAlignment = $this->applyFinalAnswerAlignmentGate(
+                    $organization,
+                    (string) $message,
+                    $intentResult,
+                    $this->buildFinalAnswerVerifiedContext(
+                        $organization,
+                        (string) ($contextForPrompt ?? $context ?? '')
+                    ),
+                    $finalResponse,
+                    is_array($routeAnalysis ?? null) ? $routeAnalysis : [],
+                    (string) $sessionId
+                );
+                $finalResponse = $this->normalizeAiResponse((string) $answerAlignment['response']);
+                if (($answerAlignment['validated'] ?? false) && ($answerAlignment['status'] ?? 'pass') !== 'pass') {
                     $hallucinationBlocked = true;
                 }
                 $escalationReason = $this->getEscalationReason($message, $finalResponse, $intentResult);
@@ -6135,7 +6376,7 @@ class WidgetController
     private function buildLeadSessionMetadata(Request $request, array $allUserInfo): array
     {
         $metadata = [
-            'ip' => $request->ip(),
+            'ip' => app(LocationService::class)->getClientIp($request) ?? $request->ip(),
             'user_agent' => $request->userAgent(),
             'referrer' => $request->input('referrer') ?: $request->headers->get('referer'),
             'page_url' => $request->input('page_url'),
@@ -6156,6 +6397,18 @@ class WidgetController
         return array_filter($metadata, function ($value) {
             return !is_null($value) && $value !== '';
         });
+    }
+
+    private function resolveWidgetLocationInfo(Request $request, array $allUserInfo = []): array
+    {
+        return app(LocationService::class)->getRequestLocation($request, [
+            'country' => $request->input('country') ?? ($allUserInfo['country'] ?? null),
+            'country_code' => $request->input('country_code') ?? ($allUserInfo['country_code'] ?? ($allUserInfo['countryCode'] ?? null)),
+            'region' => $request->input('region') ?? ($allUserInfo['region'] ?? null),
+            'city' => $request->input('city') ?? ($allUserInfo['city'] ?? null),
+            'location' => $request->input('location') ?? ($allUserInfo['location'] ?? null),
+            'timezone' => $request->input('timezone') ?? ($allUserInfo['timezone'] ?? null),
+        ]);
     }
 
     private function logIntentAnalytics(int $organizationId, string $sessionId, ?array $intentResult, Request $request, array $locationInfo = [], ?array $sessionMetadata = null): void
@@ -6184,7 +6437,7 @@ class WidgetController
                 'page_title' => $pageTitle ?: '',
                 'referrer' => $referrer ?: '',
                 'user_agent' => $userAgent,
-                'ip_address' => $request->ip(),
+                'ip_address' => $sessionMetadata['ip'] ?? app(LocationService::class)->getClientIp($request) ?? $request->ip(),
                 'country' => $locationInfo['country'] ?? null,
                 'region' => $locationInfo['region'] ?? null,
                 'city' => $locationInfo['location'] ?? null,
@@ -6254,7 +6507,7 @@ class WidgetController
                 'page_title' => $pageTitle ?: '',
                 'referrer' => $referrer ?: '',
                 'user_agent' => $userAgent,
-                'ip_address' => $request->ip(),
+                'ip_address' => $sessionMetadata['ip'] ?? app(LocationService::class)->getClientIp($request) ?? $request->ip(),
                 'country' => $locationInfo['country'] ?? null,
                 'region' => $locationInfo['region'] ?? null,
                 'city' => $locationInfo['location'] ?? null,
@@ -6355,7 +6608,7 @@ class WidgetController
                     'page_title' => $sessionMetadata['page_title'] ?? '',
                     'referrer' => $sessionMetadata['referrer'] ?? '',
                     'user_agent' => $userAgent,
-                    'ip_address' => $request->ip(),
+                    'ip_address' => $sessionMetadata['ip'] ?? app(LocationService::class)->getClientIp($request) ?? $request->ip(),
                     'country' => $conversation->visitor_country,
                     'region' => $conversation->visitor_region,
                     'city' => $conversation->visitor_location,
@@ -6503,25 +6756,39 @@ class WidgetController
         return null;
     }
 
+    private function respondToHumanRequest(
+        Organization $organization, string $sessionId, string $message, string $inferenceMessage,
+        array $userInfo, array $locationInfo, Request $request, ?array $sessionMetadata,
+        ?array $analysis = null
+    ): ?string {
+        $routing = app(\App\Services\Widget\WidgetQueryRouting::class);
+        if (!$routing->requestsHuman($message) && !$routing->requestsHuman($inferenceMessage)
+            && ($analysis['intent'] ?? null) !== 'human_handoff') {
+            return null;
+        }
+
+        $intent = $analysis ?? $routing->handoffAnalysis($inferenceMessage);
+        $text = $this->buildHandoffMessage($organization);
+        $conversation = $this->saveConversationToDatabase(
+            $organization, $sessionId, $message, $text, $userInfo, $locationInfo, $intent
+        );
+        $this->logIntentAnalytics($organization->id, $sessionId, $intent, $request, $locationInfo, $sessionMetadata);
+        if ($conversation) {
+            $this->handleEscalationIfNeeded(
+                $conversation, $message, $text, $intent, $request, $sessionMetadata, 'user_requested_human'
+            );
+        }
+        $this->mergeDebugExtra(['response_path' => 'human_handoff', 'shopify_lookup_attempted' => false]);
+
+        return $text;
+    }
+
     private function getEscalationReason(string $userMessage, string $responseText, ?array $intentResult): ?string
     {
         $message = mb_strtolower($userMessage);
-
-        // Only escalate when the user is explicitly REQUESTING a human — not when they merely
-        // mention the words in a comparison or informational question.
-        // e.g. "speak to a human", "want an agent", "connect me to a person" → escalate
-        //      "how AI differ from human agent?"                              → do NOT escalate
-        $humanRequestPatterns = [
-            '/\b(speak|talk|chat|connect|transfer|escalate|reach|get)\s+(to|with|a)?\s*(human|agent|person|representative|staff|support staff|live agent|real person)\b/i',
-            '/\b(want|need|prefer|request|require|like)\s+(a\s+)?(human|agent|person|live|real)\b/i',
-            '/\b(human|agent|person|representative)\s+(please|now|asap|immediately|urgently)\b/i',
-            '/\bnot\s+(talking|speaking|chatting)\s+(to\s+)?(a\s+)?(bot|ai|robot|machine|computer)\b/i',
-            '/\b(stop|quit)\s+(bot|ai|robot|automated)\b/i',
-        ];
-        foreach ($humanRequestPatterns as $pattern) {
-            if (preg_match($pattern, $message)) {
-                return 'user_requested_human';
-            }
+        if (app(\App\Services\Widget\WidgetQueryRouting::class)->requestsHuman($userMessage)
+            || ($intentResult['intent'] ?? null) === 'human_handoff') {
+            return 'user_requested_human';
         }
 
         $complaintKeywords = [
@@ -6745,15 +7012,22 @@ class WidgetController
         return $faqMatch;
     }
 
-    private function getExactFaqMatchResponse(?array $searchResults, Organization $organization, string $message = ''): ?array
+    private function getExactFaqMatchResponse(
+        ?array $searchResults,
+        Organization $organization,
+        string $message = '',
+        ?array $intentResult = null
+    ): ?array
     {
         $preferredOrganizationMatch = $this->organizationWidgetBehaviors->preferredFaqMatch($organization, $message);
         if ($preferredOrganizationMatch) {
             return $preferredOrganizationMatch;
         }
 
-        $fallbackMatch = $this->getKeywordFaqMatchResponse($organization, $message);
-        $hasCareerIntent = $this->queryHasCareerIntent($message, $organization);
+        $fallbackMatch = $this->getKeywordFaqMatchResponse($organization, $message, $intentResult);
+        $hasModelCareerIntent = strtolower((string) ($intentResult['intent'] ?? '')) === 'job_query';
+        $hasCareerIntent = $hasModelCareerIntent
+            || $this->queryHasCareerIntent($message, $organization);
 
         if (!$searchResults || empty($searchResults['results']) || !is_array($searchResults['results'])) {
             return $fallbackMatch;
@@ -6874,7 +7148,8 @@ class WidgetController
         }
 
         $source = trim((string) ($match['match_source'] ?? ''));
-        if ($source !== 'keyword_fallback'
+        $isOrganizationBehaviorMatch = str_starts_with($source, 'organization_behavior:');
+        if (($source !== 'keyword_fallback' && !$isOrganizationBehaviorMatch)
             || $isRelatedFollowUp
             || $isAffirmativeContinuation
             || $this->isContactQuery($message)
@@ -7002,7 +7277,11 @@ class WidgetController
         return "I can guide you, but I can't create or access the account on your behalf. " . $verifiedResponse;
     }
 
-    private function getKeywordFaqMatchResponse(Organization $organization, string $message): ?array
+    private function getKeywordFaqMatchResponse(
+        Organization $organization,
+        string $message,
+        ?array $intentResult = null
+    ): ?array
     {
         $organizationMatch = $this->organizationWidgetBehaviors->preferredFaqMatch($organization, $message);
         if ($organizationMatch) {
@@ -7032,7 +7311,9 @@ class WidgetController
         $specificQueryTerms = array_values(array_unique(array_diff($queryTerms, $genericQueryTerms, $organizationTerms)));
 
         $careerTerms = $this->getCareerIntentTerms();
-        $hasCareerIntent = $this->queryHasCareerIntent($message, $organization);
+        $hasModelCareerIntent = strtolower((string) ($intentResult['intent'] ?? '')) === 'job_query';
+        $hasCareerIntent = $hasModelCareerIntent
+            || $this->queryHasCareerIntent($message, $organization);
 
         $faqs = OrganizationFaq::query()
             ->where('organization_id', $organization->id)
@@ -7131,7 +7412,7 @@ class WidgetController
             }
 
             $relaxCoverageForCareerFaq = $isCareerFaqCandidate
-                && ($strongKeywordHit || count($specificOverlapTerms) >= 1);
+                && ($hasModelCareerIntent || $strongKeywordHit || count($specificOverlapTerms) >= 1);
 
             if ($specificQueryCount >= 4 && !$matchedPhraseKeyword && count($specificOverlapTerms) < 2 && !$relaxCoverageForCareerFaq) {
                 continue;
@@ -7290,6 +7571,52 @@ class WidgetController
         return (bool) AdminSetting::get('ai_query_understanding_enabled', true);
     }
 
+    private function queryUnderstandingAllowsShopifyLookup(?array $analysis, array $fallbackRoute = [], ?array $intentResult = null, string $query = ''): bool
+    {
+        $routing = app(\App\Services\Widget\WidgetQueryRouting::class);
+        $analysis = $analysis ?? $intentResult;
+        return $routing->allowsShopifyTarget($analysis, 'shopify_products', $fallbackRoute, $query)
+            || $routing->allowsShopifyTarget($analysis, 'shopify_orders', $fallbackRoute, $query);
+    }
+
+    private function queryUnderstandingAllowsKnowledgeRetrieval(?array $analysis): bool
+    {
+        if (!is_array($analysis) || !array_key_exists('search_targets', $analysis)) {
+            return true;
+        }
+
+        $targets = is_array($analysis['search_targets']) ? $analysis['search_targets'] : [];
+
+        return !empty(array_intersect($targets, ['faq', 'website', 'organization_data']));
+    }
+
+    private function hasAuthoritativeQueryUnderstanding(?array $analysis): bool
+    {
+        if (!is_array($analysis)) {
+            return false;
+        }
+
+        $intent = strtolower(trim((string) ($analysis['intent'] ?? '')));
+
+        return $intent !== '' && $intent !== 'unknown';
+    }
+
+    private function queryUnderstandingIntentMatches(
+        ?array $analysis,
+        array $allowedIntents,
+        bool $fallbackDecision
+    ): bool {
+        if (!$this->hasAuthoritativeQueryUnderstanding($analysis)) {
+            return $fallbackDecision;
+        }
+
+        return in_array(
+            strtolower(trim((string) ($analysis['intent'] ?? ''))),
+            $allowedIntents,
+            true
+        );
+    }
+
     private function intentResultFromQueryUnderstanding(array $analysis): array
     {
         return [
@@ -7307,10 +7634,13 @@ class WidgetController
         $targets = is_array($analysis['search_targets'] ?? null) ? $analysis['search_targets'] : [];
         $intent = strtolower((string) ($analysis['intent'] ?? ''));
         $route = is_array($analysis['route'] ?? null) ? $analysis['route'] : [];
-        $signals = array_values(array_unique(array_filter(array_merge(
+        $rawSignals = Arr::flatten(array_merge(
             is_array($routeAnalysis['signals'] ?? null) ? $routeAnalysis['signals'] : [],
             is_array($route['signals'] ?? null) ? $route['signals'] : []
-        ))));
+        ));
+        $signals = array_values(array_unique(array_filter(array_map(static function ($signal) {
+            return is_scalar($signal) ? trim((string) $signal) : '';
+        }, $rawSignals))));
 
         if (in_array('shopify_products', $targets, true) || $intent === 'product_search') {
             $signals[] = 'product_lookup';
@@ -7354,16 +7684,23 @@ class WidgetController
             };
         }
 
+        // A resolved current-turn decision must replace, not OR with, fallback
+        // product guesses left over from rule extraction or conversation history.
+        $requiresProductResolution = (bool) ($route['requires_product_resolution']
+            ?? (in_array('shopify_products', $targets, true) || ($intent === 'product_search' && $productCandidate !== '')));
+        if (in_array($intent, ['human_handoff', 'contact', 'callback_request', 'job_query', 'booking', 'unknown'], true)) {
+            $requiresProductResolution = false;
+        }
+        if (!$requiresProductResolution) {
+            unset($slots['product_candidate']);
+            $signals = array_values(array_diff($signals, ['product_lookup']));
+        }
+
         return array_merge($routeAnalysis, [
             'primary_route' => $primaryRoute,
             'signals' => $signals,
             'slots' => $slots,
-            'requires_product_resolution' => (bool) (
-                ($routeAnalysis['requires_product_resolution'] ?? false)
-                || ($route['requires_product_resolution'] ?? false)
-                || in_array('shopify_products', $targets, true)
-                || ($intent === 'product_search' && $productCandidate !== '')
-            ),
+            'requires_product_resolution' => $requiresProductResolution,
             'policy_only' => (bool) (($routeAnalysis['policy_only'] ?? false) || ($route['policy_only'] ?? false)),
         ]);
     }
@@ -7522,6 +7859,16 @@ class WidgetController
         preg_match_all('/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i', $text, $matches);
 
         return array_values(array_unique(array_map('strtolower', $matches[0] ?? [])));
+    }
+
+    private function extractPhoneNumbersFromText(string $text): array
+    {
+        preg_match_all('/\+?[\d][\d\s\-\(\)]{6,}/', $text, $matches);
+
+        return array_values(array_filter(array_unique(array_map(
+            static fn ($match) => preg_replace('/\D+/', '', (string) $match),
+            $matches[0] ?? []
+        )), static fn ($digits) => is_string($digits) && strlen($digits) >= 7));
     }
 
     private function extractDomainsFromText(string $text): array
@@ -8885,11 +9232,15 @@ class WidgetController
         $minReasoningBuffer = max(512, min($maxCompletionTokens, (int) config('openai.widget_reasoning_buffer_min_tokens', 1200)));
         $visibleTokenBudget = max(80, min($maxVisibleTokens, $visibleTokenBudget));
         $isGptFiveFamily = str_starts_with($model, 'gpt-5');
+        $isGptFiveFourFamily = str_starts_with($model, 'gpt-5.4');
         $isGptFiveOneFamily = str_starts_with($model, 'gpt-5.1');
 
         $reasoningEffort = null;
         $reasoningBuffer = 0;
-        if ($isGptFiveOneFamily) {
+        if ($isGptFiveFourFamily) {
+            $reasoningEffort = 'low';
+            $reasoningBuffer = max($minReasoningBuffer, min(2400, $visibleTokenBudget * 3));
+        } elseif ($isGptFiveOneFamily) {
             $reasoningEffort = 'low';
             $reasoningBuffer = max($minReasoningBuffer, min(2400, $visibleTokenBudget * 3));
         } elseif ($isGptFiveFamily) {
@@ -10629,6 +10980,85 @@ class WidgetController
     }
 
     /**
+     * Validate the exact response at the output boundary, after every model and
+     * deterministic transformation has finished.
+     *
+     * @return array{status:string,response:string,reason:string,model:string,validated:bool}
+     */
+    private function applyFinalAnswerAlignmentGate(
+        Organization $organization,
+        string $message,
+        ?array $intentResult,
+        string $context,
+        string $answer,
+        array $routeAnalysis,
+        string $sessionId
+    ): array {
+        $safeFallback = $this->buildLowConfidenceContactFallbackResponse(
+            $organization,
+            $message,
+            $routeAnalysis
+        );
+        $validation = $this->aiAgentService->validateFinalAnswerAlignmentWithOpenAi(
+            $message,
+            $intentResult,
+            $context,
+            $answer,
+            $safeFallback,
+            $organization,
+            $sessionId
+        );
+
+        $this->mergeDebugExtra([
+            'final_answer_validation' => [
+                'status' => $validation['status'] ?? 'unknown',
+                'reason' => $validation['reason'] ?? null,
+                'model' => $validation['model'] ?? null,
+                'validated' => (bool) ($validation['validated'] ?? false),
+                'response_changed' => trim((string) ($validation['response'] ?? '')) !== trim($answer),
+            ],
+        ]);
+
+        if (($validation['status'] ?? 'pass') !== 'pass') {
+            Log::warning('Widget final answer alignment gate intervened', [
+                'organization_id' => $organization->id,
+                'session_id' => $sessionId,
+                'status' => $validation['status'] ?? 'unknown',
+                'reason' => $validation['reason'] ?? null,
+                'question_preview' => mb_substr($message, 0, 240),
+                'answer_preview' => mb_substr($answer, 0, 300),
+            ]);
+        }
+
+        return $validation;
+    }
+
+    private function buildFinalAnswerVerifiedContext(Organization $organization, string $knowledgeContext): string
+    {
+        $settings = is_array($organization->settings ?? null) ? $organization->settings : [];
+        $email = trim((string) ($organization->contact_email ?? ($settings['contact_email'] ?? '')));
+        $phone = trim((string) ($organization->contact_phone ?? ($settings['contact_phone'] ?? '')));
+        $profile = array_filter([
+            'Organization: ' . trim((string) $organization->name),
+            trim((string) ($organization->description ?? '')) !== ''
+                ? 'Description: ' . trim((string) $organization->description)
+                : null,
+            trim((string) ($organization->website ?? '')) !== ''
+                ? 'Official website: ' . trim((string) $organization->website)
+                : null,
+            $email !== '' ? 'Official email: ' . $email : null,
+            $phone !== '' ? 'Official phone: ' . $phone : null,
+        ]);
+
+        $parts = ["VERIFIED ORGANIZATION PROFILE:\n" . implode("\n", $profile)];
+        if (trim($knowledgeContext) !== '') {
+            $parts[] = "VERIFIED KNOWLEDGE CONTEXT:\n" . trim($knowledgeContext);
+        }
+
+        return implode("\n\n", $parts);
+    }
+
+    /**
      * @return array{context:string,decision:string,confidence:float,reason:string,use_context:bool,model:string}
      */
     private function applyKnowledgeContextRelevanceGate(
@@ -10736,7 +11166,60 @@ class WidgetController
             return false;
         }
 
-        return (bool) preg_match('/^(hi|hello|hey|good\s+(morning|afternoon|evening)|thanks|thank\s+you|ok|okay)$/u', $query);
+        return (bool) preg_match('/^(hi+|hello+|hey+|good\s+(morning|afternoon|evening)|thanks|thank\s*you|ok|okay)$/u', $query);
+    }
+
+    private function stripWidgetTestingPrefix(string $message): string
+    {
+        $normalized = trim($message);
+        $stripped = preg_replace('/^(?:testing|test)\s*[:\-]\s*/i', '', $normalized) ?? $normalized;
+        $stripped = trim($stripped);
+
+        return $stripped !== '' ? $stripped : $normalized;
+    }
+
+    private function isGreetingOnlyMessage(string $message): bool
+    {
+        $query = mb_strtolower(trim(strip_tags($message)));
+        $query = preg_replace('/[^\p{L}\p{N}\s]+/u', ' ', $query) ?? $query;
+        $query = trim((string) preg_replace('/\s+/', ' ', $query));
+
+        return (bool) preg_match('/^(hi+|hello+|hey+|good\s+(morning|afternoon|evening))$/u', $query);
+    }
+
+    private function buildSimpleGreetingResponse(Organization $organization): string
+    {
+        $name = trim((string) $organization->name);
+
+        return $name !== ''
+            ? "Hello! Welcome to {$name}. How can we help you today?"
+            : 'Hello! How can we help you today?';
+    }
+
+    private function isExplicitServiceDecline(string $message): bool
+    {
+        $query = mb_strtolower(trim(strip_tags($message)));
+        $query = str_replace(['’', '`'], "'", $query);
+        $query = preg_replace('/[^\p{L}\p{N}\s\']+/u', ' ', $query) ?? $query;
+        $query = trim((string) preg_replace('/\s+/', ' ', $query));
+
+        if (in_array($query, ['no thanks', 'no thank you', 'not interested', 'not needed', 'maybe later'], true)) {
+            return true;
+        }
+
+        return (bool) preg_match(
+            '/\b(?:i\s+)?(?:do\s+not|don\'t|dont)\s+(?:want|need|require)\s+(?:any\s+|your\s+|the\s+)?(?:service|services|help|assistance|offers?)\b|\b(?:i\s+am\s+|i\'m\s+)?not\s+interested\s+in\s+(?:any\s+|your\s+|the\s+)?(?:service|services|offers?)\b|\b(?:stop|do\s+not|don\'t|dont)\s+(?:contacting|contact|messaging|message)\s+me\b|^unsubscribe$/u',
+            $query
+        );
+    }
+
+    private function buildServiceDeclineResponse(string $message): string
+    {
+        $query = mb_strtolower(trim($message));
+
+        return str_contains($query, 'thank')
+            ? 'No problem. Take care!'
+            : "Understood. We won't continue with service information. Take care!";
     }
 
     private function shouldAllowGenericHelpfulAnswer(string $message, ?Organization $organization = null, ?string $normalizedMessage = null): bool
@@ -11322,7 +11805,7 @@ class WidgetController
         // Single-word / exact phrase acknowledgements
         $acknowledgements = [
             'ok', 'okay', 'k', 'kk', 'alright', 'all right',
-            'cool', 'great', 'fine', 'thanks', 'thank you',
+            'cool', 'great', 'fine', 'thanks', 'thank you', 'thankyou',
             'thx', 'ty', 'got it',
             'ଧନ୍ୟବାଦ', 'ଧନ୍ୟବାଦ୍', 'ଧନୈବାଦ', 'ଧନୈବାଦ୍',
             'ନା', 'ନାହିଁ',
@@ -11335,10 +11818,10 @@ class WidgetController
         // Combined ack + thank-you phrases (these are conversational closings, not queries)
         // e.g. "okay thank you", "ok thanks", "thank you so much", "thanks a lot"
         $combinedPatterns = [
-            '/^(ok|okay|alright|great|cool|fine)\s+(thank(s| you)(\.| so much| a lot| very much)?|thx|ty)$/i',
-            '/^thank(s| you)(\.| so much| a lot| very much)?\s*(ok|okay|alright|bye|goodbye)?$/i',
+            '/^(ok|okay|alright|great|cool|fine)\s+(thank(s|\s*you)(\.| so much| a lot| very much)?|thx|ty)$/i',
+            '/^thank(s|\s*you)(\.| so much| a lot| very much)?\s*(ok|okay|alright|bye|goodbye)?$/i',
             '/^(many|big|sincere)?\s*thanks(\.| a lot| so much| very much)?$/i',
-            '/^thank you\s*(so much|very much|a lot|for (your|the) help)?[.!]*$/i',
+            '/^thank\s*you\s*(so much|very much|a lot|for (your|the) help)?[.!]*$/i',
             "/^(that(s|'s) (all|it)|nothing else|no more)([,\\s]+(thank(s| you)|thx|ty))?\$/i",
             '/^(ଧନ୍ୟବାଦ|ଧନ୍ୟବାଦ୍|ଧନୈବାଦ|ଧନୈବାଦ୍)\s*(ନମସ୍କାର)?$/u',
         ];
@@ -12313,6 +12796,11 @@ class WidgetController
         return str_starts_with(strtolower(trim((string) $model)), 'deepseek-r1');
     }
 
+    private function buildUserFacingAnswerHygieneInstruction(): string
+    {
+        return "Never expose internal decision language or planning metadata such as 'resolved subject', 'resolved intent', 'detected intent', 'interpreted query', 'we do not need more info', 'no more info is needed', 'context is enough', 'list options', 'retrieval', or 'routing'. Do not prefix the reply with your classification or subject resolution. Write only the customer-facing answer as a helpful sales/support assistant, not as an internal planner.";
+    }
+
     private function stripReasoningBlocks(string $response): string
     {
         $cleaned = preg_replace('/<think>.*?<\/think>\s*/is', '', $response) ?? $response;
@@ -12330,7 +12818,7 @@ class WidgetController
 
         return $this->looksLikeContextAuditLeak($clean)
             || (bool) preg_match(
-            '/^(?:first,?\s+i\s+need\s+to\s+understand|let(?:\'s|\s+me)\s+(?:think|break\s+this\s+down|analy(?:s|z)e)|thinking\s+process|analysis:|reasoning:|step\s+1\b|1\.\s+\*\*)/i',
+            '/^(?:\s*\*{0,2}\s*(?:resolved\s+(?:subject|intent|entity|topic|query)|interpreted\s+(?:subject|intent|query)|detected\s+intent)\s*\*{0,2}\s*[:\-\x{2013}\x{2014}]|first,?\s+i\s+need\s+to\s+understand|let(?:\'s|\s+me)\s+(?:think|break\s+this\s+down|analy(?:s|z)e)|thinking\s+process|analysis:|reasoning:|step\s+1\b|1\.\s+\*\*)/iu',
             $clean
         ) || ((bool) preg_match('/\bcurrent\s+context\b/i', $clean)
             && (bool) preg_match('/\bstrict\s+knowledge\s+base\s+policy\b|i\s+shouldn\'t\s+infer|now,\s+checking\s+the\s+current\s+context\b/i', $clean));
@@ -12644,7 +13132,7 @@ class WidgetController
         $endPhrases = [
             'no', 'nope', 'nah', 'no thanks', 'no thank you', 'not needed',
             'not interested', 'no problem', 'all good', "that's all", 'thats all',
-            'goodbye', 'bye', 'see you', 'later', 'thanks bye', 'thank you bye',
+            'goodbye', 'bye', 'see you', 'later', 'thankyou', 'thanks bye', 'thank you bye',
             'okay bye', 'ok bye', 'ciao', 'cheers',
             "i'm good", 'im good', 'all set', 'nothing else',
             'have a good day', 'have a great day', 'take care',
@@ -13154,6 +13642,10 @@ class WidgetController
     {
         if ($html === '') return '';
 
+        // Processing instructions from CMS imports cause strip_tags() to erase
+        // the entire fragment, including otherwise valid FAQ text.
+        $html = preg_replace('/<\?(?:xml|php)[^>]*(?:\?>|>)/i', '', $html) ?? $html;
+
         // Replace anchors with readable text; if label is a URL, prefer the href URL to avoid duplication
         $html = preg_replace_callback('/<a\s+[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)<\/a>/is', function ($m) {
             $url = trim($m[1]);
@@ -13264,8 +13756,16 @@ class WidgetController
         $text = preg_replace('/([^\n])\*\*([A-Z][^*\n]{1,30}):\*\*/', "$1\n**$2:**", $text);
         $text = $this->stripInternalEnvelopeMetadata($text);
         $text = $this->stripUnsupportedAlternativeContextOffer($text);
+        $text = $this->stripUserFacingInternalDecisionLanguage($text);
         $text = $this->normalizePricingPlanResponseText($text);
         return trim($text);
+    }
+
+    private function normalizeStoredWidgetMessage(string $message, string $senderType): string
+    {
+        return in_array(strtolower(trim($senderType)), ['ai', 'assistant', 'bot'], true)
+            ? $this->normalizeAiResponse($message)
+            : $message;
     }
 
     private function stripInternalEnvelopeMetadata(string $text): string
@@ -13313,6 +13813,48 @@ class WidgetController
         ) ?? $clean;
 
         return trim(preg_replace('/[ \t]{2,}/', ' ', $clean) ?? $clean);
+    }
+
+    private function stripUserFacingInternalDecisionLanguage(string $text): string
+    {
+        $clean = trim($text);
+        if ($clean === '') {
+            return '';
+        }
+
+        // Remove model-only planning/classification lines while preserving the
+        // customer-facing answer that follows them. Support both common bold
+        // Markdown forms: **Resolved subject:** and **Resolved subject**:.
+        $internalLabelPattern = '(?:USER\'S\h+QUESTION|CURRENT\h+CONTEXT|CONTEXT|ANALYSIS|REASONING|ROUTING|RETRIEVAL|RESOLVED\h+(?:SUBJECT|INTENT|ENTITY|TOPIC|QUERY)|INTERPRETED\h+(?:SUBJECT|INTENT|QUERY)|DETECTED\h+INTENT|INTERNAL\h+(?:ANALYSIS|DECISION|PLAN))';
+        $clean = preg_replace(
+            '/^\h*(?:[-*]\h+)?\*{0,2}\h*' . $internalLabelPattern . '\h*\*{0,2}\h*(?::|[-\x{2013}\x{2014}])\h*\*{0,2}[^\r\n]*(?:\R|$)/imu',
+            '',
+            $clean
+        ) ?? $clean;
+
+        $clausePatterns = [
+            '/\s*,?\s*(?:and\s+)?we\s+(?:do\s+not|don\'t)\s+need\s+(?:any\s+)?(?:more|additional)\s+(?:info|information)(?:\s+to\s+[^.;!?\n]*)?/iu',
+            '/\s*,?\s*(?:and\s+)?no\s+(?:more|additional)\s+(?:info|information)\s+is\s+needed(?:\s+to\s+[^.;!?\n]*)?/iu',
+            '/\s*,?\s*(?:and\s+)?(?:the\s+)?(?:current\s+|provided\s+)?context\s+is\s+(?:enough|sufficient)(?:\s+to\s+[^.;!?\n]*)?/iu',
+            '/\s*,?\s*(?:and\s+)?(?:we\s+can\s+)?(?:list\s+options|route\s+this|use\s+retrieval)(?:\s+[^.;!?\n]*)?/iu',
+        ];
+
+        foreach ($clausePatterns as $pattern) {
+            $clean = preg_replace($pattern, '', $clean) ?? $clean;
+        }
+
+        $metaSentencePattern = '/(?:^|(?<=[.!?])\s+)[^.!?\n]*(?:\b(?:current\s+context|provided\s+context|candidate\s+context|context\s+verification|retrieval|routing|semantic\s+score|candidate\s+score|confidence\s+score|internal\s+(?:check|planner|reasoning|decision|audit))\b)[^.!?\n]*[.!?]?/iu';
+        $clean = preg_replace($metaSentencePattern, '', $clean) ?? $clean;
+
+        $clean = preg_replace('/;\s*otherwise\s+/iu', '. ', $clean) ?? $clean;
+        $clean = preg_replace('/\botherwise\s+(?=contact\s+us|please\s+contact|email:|phone:|website:)/iu', '', $clean) ?? $clean;
+        $clean = preg_replace('/\s+([,.;!?])/', '$1', $clean) ?? $clean;
+        $clean = preg_replace('/,\s*([.;!?])/', '$1', $clean) ?? $clean;
+        $clean = preg_replace('/([.!?]){2,}/', '$1', $clean) ?? $clean;
+        $clean = preg_replace('/[ \t]{2,}/', ' ', $clean) ?? $clean;
+        $clean = preg_replace('/\n{3,}/', "\n\n", $clean) ?? $clean;
+
+        return trim($clean, " \t\n\r\0\x0B,;:-");
     }
 
     private function stripLeadingEchoedUserMessage(string $response, string $message): string
@@ -13745,7 +14287,7 @@ class WidgetController
             return is_array($product) && trim((string) ($product['title'] ?? '')) !== '';
         }));
 
-        if (!empty($products)) {
+        if (!empty($products) && !$this->messageContainsSkuLikeReference($message)) {
             $filteredAlternatives = $this->filterShopifyAlternativesByRequestedCategory($products, $requested, $organization);
             if (!empty($filteredAlternatives)) {
                 $products = $filteredAlternatives;
@@ -13892,6 +14434,113 @@ class WidgetController
             '**Product:** ' . $title,
             '**Product Link:** ' . $url,
         ]);
+    }
+
+    private function buildStructuredShopifyExactSkuResponse(string $message, $shopifyData, Organization $organization): ?string
+    {
+        if (!is_array($shopifyData)
+            || (($shopifyData['query_type'] ?? null) !== 'products')
+            || (($shopifyData['specific_match'] ?? true) !== true)
+            || !$this->messageContainsSkuLikeReference($message)) {
+            return null;
+        }
+
+        $products = array_values(array_filter($shopifyData['data'] ?? [], static function ($product) {
+            return is_array($product) && trim((string) ($product['title'] ?? '')) !== '';
+        }));
+        if (empty($products)) {
+            return null;
+        }
+
+        $product = $products[0];
+        $requestedSku = '';
+        if (preg_match('/\bsku\b\s*(?:[#:\-]\s*)?([a-z0-9._-]+)\b/i', $message, $matches)) {
+            $requestedSku = strtoupper(trim((string) ($matches[1] ?? '')));
+        }
+        if ($requestedSku === '') {
+            $requestedSku = strtoupper(trim((string) (is_array($product['skus'] ?? null) ? ($product['skus'][0] ?? '') : '')));
+        }
+
+        $currency = strtoupper(trim((string) ($product['currency'] ?? 'USD')));
+        $price = isset($product['price']) && is_numeric($product['price'])
+            ? number_format((float) $product['price'], 2)
+            : null;
+        $inventory = isset($product['inventory']) ? max(0, (int) $product['inventory']) : null;
+        $available = (bool) ($product['available'] ?? ($inventory !== null && $inventory > 0));
+
+        $lines = ['**Product:** ' . trim((string) $product['title'])];
+        if ($requestedSku !== '') {
+            $lines[] = '**SKU:** ' . $requestedSku;
+        }
+
+        $specifications = $this->extractShopifyProductSpecifications((string) ($product['description'] ?? ''));
+        if (!empty($specifications)) {
+            $lines[] = '**Verified Specifications:** ' . implode('; ', $specifications);
+        }
+
+        $variantTitles = array_values(array_unique(array_filter(array_map(static function ($variant) {
+            $title = trim((string) ($variant['title'] ?? ''));
+            return $title !== '' && strcasecmp($title, 'Default Title') !== 0 ? $title : '';
+        }, is_array($product['variants'] ?? null) ? $product['variants'] : []))));
+        if (!empty($variantTitles)) {
+            $lines[] = '**Available Sizes/Variants:** ' . implode(', ', array_slice($variantTitles, 0, 12));
+        }
+
+        $lines[] = '**Stock:** ' . ($available
+            ? 'In stock' . ($inventory !== null ? ' (' . number_format($inventory) . ' available)' : '')
+            : 'Out of stock');
+        if ($price !== null) {
+            $lines[] = '**Price:** ' . $currency . ' ' . $price;
+        }
+
+        $url = $this->canonicalizeShopifyProductUrl((string) ($product['url'] ?? ''), $organization);
+        if ($url !== '') {
+            $lines[] = '**Product Link:** ' . $url;
+        }
+
+        if (preg_match('/\b(sample|samples)\b/i', $message)) {
+            $contact = $this->buildContactResponse(
+                $organization->contact_email ?? ($organization->settings['contact_email'] ?? null),
+                $organization->contact_phone ?? ($organization->settings['contact_phone'] ?? null),
+                $organization->website ?? null
+            );
+            $lines[] = '**Sample Request:** Sample availability, cost, and lead time are not listed in the live store data.'
+                . ($contact !== '' ? ' ' . $contact : ' Please contact us directly so we can confirm them.');
+        }
+
+        return implode("\n", $lines);
+    }
+
+    private function extractShopifyProductSpecifications(string $description): array
+    {
+        $text = html_entity_decode(strip_tags($description), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $text = trim((string) preg_replace('/\s+/', ' ', $text));
+        if ($text === '') {
+            return [];
+        }
+
+        $patterns = [
+            '/\b\d+(?:\.\d+)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|in(?:ches?)?|["″])?(?:\s*\([^)]{1,30}\))?/iu',
+            '/\b\d+(?:\.\d+)?\s*(?:-|–|to)\s*\d+(?:\.\d+)?\s*(?:mm|cm|in(?:ches?)?)\s*(?:thick(?:ness)?)?/iu',
+            '/\b\d+\s*(?:pcs?|pieces?|pack)\b/iu',
+            '/\bweight\s*:\s*\d+(?:\.\d+)?\s*(?:lb|lbs|kg|g)\.?/iu',
+        ];
+
+        $specifications = [];
+        foreach ($patterns as $pattern) {
+            if (!preg_match_all($pattern, $text, $matches)) {
+                continue;
+            }
+
+            foreach ($matches[0] as $match) {
+                $value = trim((string) $match, " \t\n\r\0\x0B.,;");
+                if ($value !== '') {
+                    $specifications[strtolower($value)] = $value;
+                }
+            }
+        }
+
+        return array_slice(array_values($specifications), 0, 6);
     }
 
     private function buildStructuredShopifyAvailabilityResponse(string $message, $shopifyData): ?string
@@ -14340,7 +14989,13 @@ class WidgetController
      * - If official email/phone are provided, replace any found with the official ones.
      * - If not provided, remove any email/phone-like strings and point to website.
      */
-    private function enforceOfficialContacts(string $text, ?string $officialEmail, ?string $officialPhone, string $officialWebsite): string
+    private function enforceOfficialContacts(
+        string $text,
+        ?string $officialEmail,
+        ?string $officialPhone,
+        string $officialWebsite,
+        array $trustedPhoneNumbers = []
+    ): string
     {
         $out = $text;
 
@@ -14381,13 +15036,21 @@ class WidgetController
                 }
             }
             $hasStructuredMultiplePhones = count($distinctPhoneNumbers) > 1;
+            $trustedPhoneDigits = array_fill_keys(array_values(array_filter(array_map(
+                static fn ($phone) => preg_replace('/\D+/', '', (string) $phone),
+                $trustedPhoneNumbers
+            ))), true);
 
             if (!empty($officialPhone) && !$hasStructuredMultiplePhones) {
-                $out = preg_replace_callback($phonePattern, function($m) use ($officialPhone) {
+                $out = preg_replace_callback($phonePattern, function ($m) use ($officialPhone, $trustedPhoneDigits) {
                     // Keep if it's clearly not a phone (e.g., numbers with letters), else replace
                     $candidate = trim($m[0]);
                     // Count digits to avoid replacing long IDs with too few digits
                     $digits = preg_replace('/\D+/', '', $candidate);
+                    if (isset($trustedPhoneDigits[$digits])) {
+                        return $candidate;
+                    }
+
                     return strlen($digits) >= 7 ? $officialPhone : $candidate;
                 }, $out) ?? $out;
             } else {
@@ -14446,7 +15109,10 @@ class WidgetController
             'starterPrompts' => $this->getWidgetStarterPrompts($organization),
             'theme' => $organization->settings['widget_theme'] ?? 'default',
             'position' => $organization->settings['widget_position'] ?? 'bottom-right',
-            'primaryColor' => $organization->settings['primary_color'] ?? '#007bff'
+            'primaryColor' => $organization->settings['primary_color'] ?? '#007bff',
+            'feedbackEnabled' => array_key_exists('widget_feedback_enabled', $organization->settings ?? [])
+                ? (bool) $organization->settings['widget_feedback_enabled']
+                : true,
         ])->header('X-Robots-Tag', 'noindex, nofollow');
     }
 
@@ -14504,7 +15170,11 @@ class WidgetController
         }
 
         $userInfo     = $request->input('user_info', []);
-        $locationInfo = $request->input('location_info', []);
+        $providedLocation = $request->input('location_info', []);
+        $locationInfo = $this->resolveWidgetLocationInfo($request, array_merge(
+            is_array($userInfo) ? $userInfo : [],
+            is_array($providedLocation) ? $providedLocation : []
+        ));
         $sessionId    = $this->resolveWidgetSessionId((string) $request->input('session_id', ''));
 
         if (empty($userInfo['name']) || empty($userInfo['email']) || empty($sessionId)) {
@@ -14539,6 +15209,12 @@ class WidgetController
                 ->header('X-Robots-Tag', 'noindex, nofollow');
         }
 
+        $settings = is_array($organization->settings ?? null) ? $organization->settings : [];
+        if (array_key_exists('widget_feedback_enabled', $settings) && !$settings['widget_feedback_enabled']) {
+            return response()->json(['success' => false, 'error' => 'Widget feedback is disabled'], 403)
+                ->header('X-Robots-Tag', 'noindex, nofollow');
+        }
+
         if (!$this->isWidgetRequestAllowedForOrganization($organization, $request)) {
             return response()->json(['success' => false, 'error' => 'Widget request origin is not allowed for this organization'], 403)
                 ->header('X-Robots-Tag', 'noindex, nofollow');
@@ -14550,33 +15226,95 @@ class WidgetController
             'feedback' => 'nullable|string|max:2000',
             'page_url' => 'nullable|string|max:1000',
             'message' => 'nullable|string|max:20000',
+            'feedback_id' => 'nullable|string|max:100',
         ]);
 
-        $conversation = ChatConversation::where('organization_id', $organization->id)
-            ->where('conversation_id', $validated['session_id'])
-            ->first();
+        $feedbackText = trim((string) ($validated['feedback'] ?? ''));
+        $pageUrl = trim((string) ($validated['page_url'] ?? ''));
+        $aboutMessage = trim((string) ($validated['message'] ?? ''));
+        $feedbackId = trim((string) ($validated['feedback_id'] ?? ''));
+        $organization = $this->resolveIncomingWidgetOrganization(
+            $organization,
+            $aboutMessage,
+            (string) $validated['session_id'],
+            $request
+        );
 
-        if (!$conversation) {
+        $result = DB::transaction(function () use (
+            $organization,
+            $validated,
+            $feedbackText,
+            $pageUrl,
+            $aboutMessage,
+            $feedbackId,
+            $request
+        ) {
+            $conversation = ChatConversation::where('organization_id', $organization->id)
+                ->where('conversation_id', $validated['session_id'])
+                ->lockForUpdate()
+                ->first();
+
+            if (!$conversation) {
+                return null;
+            }
+
+            $metadata = is_array($conversation->metadata ?? null) ? $conversation->metadata : [];
+            $entries = is_array($metadata['widget_feedback'] ?? null) ? $metadata['widget_feedback'] : [];
+
+            foreach (array_reverse($entries) as $entry) {
+                if (!is_array($entry)) {
+                    continue;
+                }
+
+                $sameFeedbackId = $feedbackId !== ''
+                    && hash_equals((string) ($entry['feedback_id'] ?? ''), $feedbackId);
+                $sameRecentSubmission = (bool) ($entry['helpful'] ?? false) === (bool) $validated['helpful']
+                    && (string) ($entry['feedback'] ?? '') === $feedbackText
+                    && (string) ($entry['page_url'] ?? '') === $pageUrl
+                    && (string) ($entry['message'] ?? '') === $aboutMessage
+                    && !empty($entry['submitted_at'])
+                    && rescue(
+                        fn () => \Carbon\Carbon::parse($entry['submitted_at'])->greaterThanOrEqualTo(now()->subSeconds(30)),
+                        false,
+                        report: false
+                    );
+
+                if ($sameFeedbackId || $sameRecentSubmission) {
+                    return [
+                        'conversation' => $conversation,
+                        'duplicate' => true,
+                    ];
+                }
+            }
+
+            $entries[] = [
+                'feedback_id' => $feedbackId ?: null,
+                'helpful' => (bool) $validated['helpful'],
+                'feedback' => $feedbackText ?: null,
+                'page_url' => $pageUrl ?: null,
+                'message' => $aboutMessage ?: null,
+                'submitted_at' => now()->toISOString(),
+                'ip' => $request->ip(),
+                'user_agent' => (string) $request->userAgent(),
+            ];
+            $metadata['widget_feedback'] = $entries;
+            $metadata['last_widget_feedback_at'] = now()->toISOString();
+
+            $conversation->metadata = $metadata;
+            $conversation->save();
+
+            return [
+                'conversation' => $conversation,
+                'duplicate' => false,
+            ];
+        });
+
+        if ($result === null) {
             return response()->json(['success' => false, 'error' => 'Conversation not found'], 404)
                 ->header('X-Robots-Tag', 'noindex, nofollow');
         }
 
-        $metadata = is_array($conversation->metadata ?? null) ? $conversation->metadata : [];
-        $entries = is_array($metadata['widget_feedback'] ?? null) ? $metadata['widget_feedback'] : [];
-        $entries[] = [
-            'helpful' => (bool) $validated['helpful'],
-            'feedback' => trim((string) ($validated['feedback'] ?? '')) ?: null,
-            'page_url' => trim((string) ($validated['page_url'] ?? '')) ?: null,
-            'message' => trim((string) ($validated['message'] ?? '')) ?: null,
-            'submitted_at' => now()->toISOString(),
-            'ip' => $request->ip(),
-            'user_agent' => (string) $request->userAgent(),
-        ];
-        $metadata['widget_feedback'] = $entries;
-        $metadata['last_widget_feedback_at'] = now()->toISOString();
-
-        $conversation->metadata = $metadata;
-        $conversation->save();
+        $conversation = $result['conversation'];
 
         Log::info('Widget feedback captured', [
             'org_id' => $organization->id,
@@ -14586,7 +15324,10 @@ class WidgetController
             'has_feedback' => !empty($validated['feedback']),
         ]);
 
-        return response()->json(['success' => true])
+        return response()->json([
+            'success' => true,
+            'duplicate' => $result['duplicate'],
+        ])
             ->header('X-Robots-Tag', 'noindex, nofollow');
     }
 
@@ -14616,6 +15357,8 @@ class WidgetController
             return response()->json(['messages' => []], 200)
                 ->header('X-Robots-Tag', 'noindex, nofollow');
         }
+
+        $organization = $this->resolveIncomingWidgetOrganization($organization, '', $sessionId, $request);
 
         $conversation = ChatConversation::where('conversation_id', $sessionId)
             ->where('organization_id', $organization->id)
@@ -14667,6 +15410,11 @@ class WidgetController
         $phone = trim((string) $request->query('phone', ''));
         $sessionId = trim((string) $request->query('session_id', ''));
         $limit = max(1, min(50, (int) $request->query('limit', 30)));
+
+        if ($sessionId !== '') {
+            $organization = $this->resolveIncomingWidgetOrganization($organization, '', $sessionId, $request);
+        }
+
         $settings = $organization->settings ?? [];
         $chatHistoryTtlHours = (int) ($settings['chat_history_ttl_hours'] ?? 24);
         $historyCutoff = $chatHistoryTtlHours > 0
@@ -14742,7 +15490,10 @@ class WidgetController
                     'id' => $msg->id,
                     'sender' => $sender,
                     'sender_name' => $msg->getSenderDisplayName(),
-                    'message' => $msg->message,
+                    'message' => $this->normalizeStoredWidgetMessage(
+                        (string) $msg->message,
+                        (string) $msg->sender_type
+                    ),
                     'sent_at' => optional($msg->sent_at)->toISOString() ?? now()->toISOString(),
                 ];
             });
@@ -14751,6 +15502,38 @@ class WidgetController
             'session_id' => $conversation->conversation_id,
             'messages' => $messages,
         ], 200)->header('X-Robots-Tag', 'noindex, nofollow');
+    }
+
+    private function resolveIncomingWidgetOrganization(
+        Organization $requestedOrganization,
+        string $message,
+        string $sessionId,
+        ?Request $request = null
+    ): Organization {
+        $sourceOrganizationSlug = $request
+            ? app(WidgetAttributionService::class)->verifiedSourceSlug($request)
+            : null;
+        $routedOrganization = $this->organizationWidgetBehaviors->routeIncomingOrganization(
+            $requestedOrganization,
+            $message,
+            $sessionId,
+            $sourceOrganizationSlug
+        );
+
+        if (!$routedOrganization || $routedOrganization->id === $requestedOrganization->id) {
+            return $requestedOrganization;
+        }
+
+        Log::info('Widget organization behavior rerouted incoming message', [
+            'requested_org_id' => $requestedOrganization->id,
+            'requested_org_slug' => $requestedOrganization->slug,
+            'routed_org_id' => $routedOrganization->id,
+            'routed_org_slug' => $routedOrganization->slug,
+            'source_widget_slug' => $sourceOrganizationSlug,
+            'session_id' => $sessionId,
+        ]);
+
+        return $routedOrganization;
     }
 
     private function isWidgetRequestAllowedForOrganization(Organization $organization, Request $request): bool
@@ -14856,6 +15639,47 @@ class WidgetController
     /**
      * Save conversation to database
      */
+    private function startWidgetConversation(
+        Organization $organization,
+        string $sessionId,
+        array $userInfo = [],
+        array $locationInfo = []
+    ): ?ChatConversation {
+        if ($this->isNonPersistentWidgetSession($sessionId)) {
+            return null;
+        }
+
+        try {
+            return ChatConversation::firstOrCreate(
+                [
+                    'conversation_id' => $sessionId,
+                    'organization_id' => $organization->id,
+                ],
+                [
+                    'visitor_id' => $sessionId,
+                    'visitor_name' => $userInfo['name'] ?? null,
+                    'visitor_email' => $userInfo['email'] ?? null,
+                    'visitor_phone' => $userInfo['phone'] ?? null,
+                    'visitor_country' => $locationInfo['country'] ?? null,
+                    'visitor_region' => $locationInfo['region'] ?? null,
+                    'visitor_location' => $locationInfo['location'] ?? null,
+                    'status' => 'active',
+                    'agent_status' => 'ai_active',
+                    'metadata' => ['source' => 'widget'],
+                    'last_activity_at' => now(),
+                ]
+            );
+        } catch (\Throwable $exception) {
+            Log::warning('Failed starting widget conversation', [
+                'organization_id' => $organization->id,
+                'session_id' => $sessionId,
+                'error' => $exception->getMessage(),
+            ]);
+
+            return null;
+        }
+    }
+
     private function saveConversationToDatabase($organization, $sessionId, $userMessage, $aiResponse, $userInfo = [], $locationInfo = [], $intentResult = null, ?array $structuredFollowUpState = null)
     {
         if ($this->isNonPersistentWidgetSession((string) $sessionId)) {
@@ -16057,36 +16881,19 @@ class WidgetController
 
     /**
      * Server-side IP geolocation proxy — avoids CSP issues when called from widget JS.
-     * Calls ip-api.com from the server using the visitor's real IP.
+     * Uses Cloudflare/CDN headers first, then falls back to IP geolocation.
      */
     public function geoip(Request $request): \Illuminate\Http\JsonResponse
     {
-        $clientIp = $request->ip();
-        // Skip lookup for private/loopback IPs (local dev)
-        if (!$clientIp || filter_var($clientIp, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
-            return response()->json(['city' => '', 'region' => '', 'country' => '']);
-        }
+        $location = app(LocationService::class)->getRequestLocation($request);
 
-        try {
-            $resp = \Illuminate\Support\Facades\Http::timeout(3)
-                ->get("http://ip-api.com/json/{$clientIp}", [
-                    'fields' => 'status,country,regionName,city',
-                ]);
-
-            if ($resp->successful()) {
-                $data = $resp->json();
-                if (($data['status'] ?? '') === 'success') {
-                    return response()->json([
-                        'city'    => $data['city'] ?? '',
-                        'region'  => $data['regionName'] ?? '',
-                        'country' => $data['country'] ?? '',
-                    ]);
-                }
-            }
-        } catch (\Throwable $e) {
-            // Silently fail — widget will use timezone fallback
-        }
-
-        return response()->json(['city' => '', 'region' => '', 'country' => '']);
+        return response()->json([
+            'city' => $location['city'] ?? '',
+            'region' => $location['region'] ?? '',
+            'country' => $location['country'] ?? '',
+            'countryCode' => $location['country_code'] ?? '',
+            'timezone' => $location['timezone'] ?? '',
+        ])->header('Access-Control-Allow-Origin', '*')
+            ->header('X-Robots-Tag', 'noindex, nofollow');
     }
 }

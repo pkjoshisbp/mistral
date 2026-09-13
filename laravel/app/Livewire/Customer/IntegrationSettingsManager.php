@@ -38,6 +38,7 @@ class IntegrationSettingsManager extends Component
     public $widget_offset_x = 20;
     public $widget_offset_y = 20;
     public $chat_history_ttl_hours = 24;
+    public $widget_feedback_enabled = true;
     public $widget_custom_css = '';
     public $widget_custom_js = '';
 
@@ -58,11 +59,14 @@ class IntegrationSettingsManager extends Component
         'schedule_questions' => '',
     ];
 
-    // Chat email notifications
+    // Chat notifications
+    public $notify_new_chat_enabled = false;
     public $notify_chat_email_enabled = false;
     public $notify_chat_emails = '';
     public $notify_chat_email_mode = 'immediate';
     public $notify_chat_email_interval_minutes = 10;
+    public $notify_visitor_on_agent_reply = false;
+    public $agent_reply_visitor_email_inactive_minutes = 30;
     public $lead_notify_enabled = false;
     public $lead_notify_emails = '';
     public $lead_notify_webhook_url = '';
@@ -96,13 +100,17 @@ class IntegrationSettingsManager extends Component
         'widget_offset_x' => 'required|integer|min:0|max:200',
         'widget_offset_y' => 'required|integer|min:0|max:200',
         'chat_history_ttl_hours' => 'required|integer|min:1|max:168',
+        'widget_feedback_enabled' => 'boolean',
         'widget_custom_css' => 'nullable|string|max:20000',
         'widget_custom_js' => 'nullable|string|max:20000',
         'org_type' => 'nullable|string|max:50',
+        'notify_new_chat_enabled' => 'boolean',
         'notify_chat_email_enabled' => 'boolean',
         'notify_chat_emails' => 'nullable|string|max:1000',
         'notify_chat_email_mode' => 'required|in:immediate,digest',
         'notify_chat_email_interval_minutes' => 'required|integer|min:1|max:120',
+        'notify_visitor_on_agent_reply' => 'boolean',
+        'agent_reply_visitor_email_inactive_minutes' => 'required|integer|min:0|max:10080',
         'lead_notify_enabled' => 'boolean',
         'lead_notify_emails' => 'nullable|string|max:1000',
         'lead_notify_webhook_url' => 'nullable|url|max:500',
@@ -144,6 +152,9 @@ class IntegrationSettingsManager extends Component
         $this->widget_offset_x = $settings['widget_offset_x'] ?? 20;
         $this->widget_offset_y = $settings['widget_offset_y'] ?? 20;
         $this->chat_history_ttl_hours = (int) ($settings['chat_history_ttl_hours'] ?? 24);
+        $this->widget_feedback_enabled = array_key_exists('widget_feedback_enabled', $settings)
+            ? (bool) $settings['widget_feedback_enabled']
+            : true;
         $this->widget_custom_css = (string) ($settings['widget_custom_css'] ?? '');
         $this->widget_custom_js = (string) ($settings['widget_custom_js'] ?? '');
 
@@ -164,10 +175,13 @@ class IntegrationSettingsManager extends Component
             'policy_questions' => $this->keywordsToString($storedRouteKeywords['policy_questions'] ?? []),
             'schedule_questions' => $this->keywordsToString($storedRouteKeywords['schedule_questions'] ?? []),
         ];
+        $this->notify_new_chat_enabled = (bool) ($settings['notify_new_chat_enabled'] ?? false);
         $this->notify_chat_email_enabled = (bool) ($settings['notify_chat_email_enabled'] ?? false);
         $this->notify_chat_emails = $this->keywordsToString($settings['notify_chat_emails'] ?? []);
         $this->notify_chat_email_mode = $settings['notify_chat_email_mode'] ?? 'immediate';
         $this->notify_chat_email_interval_minutes = (int) ($settings['notify_chat_email_interval_minutes'] ?? 10);
+        $this->notify_visitor_on_agent_reply = (bool) ($settings['notify_visitor_on_agent_reply'] ?? false);
+        $this->agent_reply_visitor_email_inactive_minutes = (int) ($settings['agent_reply_visitor_email_inactive_minutes'] ?? 30);
         $this->lead_notify_enabled = (bool) ($settings['lead_notify_enabled'] ?? false);
         $this->lead_notify_emails = $this->keywordsToString($settings['lead_notify_emails'] ?? []);
         $this->lead_notify_webhook_url = $settings['lead_notify_webhook_url'] ?? '';
@@ -216,6 +230,7 @@ class IntegrationSettingsManager extends Component
             $settings['widget_offset_x'] = $this->widget_offset_x;
             $settings['widget_offset_y'] = $this->widget_offset_y;
             $settings['chat_history_ttl_hours'] = $this->chat_history_ttl_hours;
+            $settings['widget_feedback_enabled'] = (bool) $this->widget_feedback_enabled;
             $settings['widget_custom_css'] = trim((string) $this->widget_custom_css) ?: null;
             $settings['widget_custom_js'] = trim((string) $this->widget_custom_js) ?: null;
 
@@ -234,10 +249,13 @@ class IntegrationSettingsManager extends Component
                 'policy_questions' => $this->stringToKeywords($this->route_signal_keywords['policy_questions'] ?? ''),
                 'schedule_questions' => $this->stringToKeywords($this->route_signal_keywords['schedule_questions'] ?? ''),
             ];
+            $settings['notify_new_chat_enabled'] = (bool) $this->notify_new_chat_enabled;
             $settings['notify_chat_email_enabled'] = (bool) $this->notify_chat_email_enabled;
             $settings['notify_chat_emails'] = $this->stringToKeywords($this->notify_chat_emails ?? '');
             $settings['notify_chat_email_mode'] = $this->notify_chat_email_mode ?? 'immediate';
             $settings['notify_chat_email_interval_minutes'] = (int) ($this->notify_chat_email_interval_minutes ?? 10);
+            $settings['notify_visitor_on_agent_reply'] = (bool) $this->notify_visitor_on_agent_reply;
+            $settings['agent_reply_visitor_email_inactive_minutes'] = (int) ($this->agent_reply_visitor_email_inactive_minutes ?? 30);
             $settings['lead_notify_enabled'] = (bool) $this->lead_notify_enabled;
             $settings['lead_notify_emails'] = $this->stringToKeywords($this->lead_notify_emails ?? '');
             $settings['lead_notify_webhook_url'] = trim((string) $this->lead_notify_webhook_url) ?: null;

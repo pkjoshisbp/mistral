@@ -1,4 +1,4 @@
-<div wire:poll.10s="checkForNewChats">
+<div>
     @if (session()->has('success'))
         <div class="alert alert-success alert-dismissible fade show" role="alert">
             {{ session('success') }}
@@ -19,11 +19,8 @@
                 Live Chats
             </h3>
             <div class="btn-group">
-                <button type="button" class="btn btn-sm btn-outline-primary" onclick="window.enableLiveChatAlerts && window.enableLiveChatAlerts()">
-                    <i class="fas fa-bell"></i> Enable alerts
-                </button>
-                <button type="button" class="btn btn-sm btn-outline-secondary" onclick="window.testLiveChatAlert && window.testLiveChatAlert()">
-                    <i class="fas fa-volume-up"></i> Test
+                <button type="button" class="btn btn-sm btn-outline-primary" onclick="window.enableNewChatPushNotifications?.()">
+                    <i class="fas fa-bell"></i> Enable push alerts
                 </button>
             </div>
         </div>
@@ -155,86 +152,3 @@
         </div>
     </div>
 </div>
-
-<script>
-document.addEventListener('livewire:init', () => {
-    const storageKey = 'livechat_alerts_enabled';
-    let audioCtx = null;
-
-    const ensureAudio = async () => {
-        if (!audioCtx) {
-            const Ctx = window.AudioContext || window.webkitAudioContext;
-            if (!Ctx) return null;
-            audioCtx = new Ctx();
-        }
-        if (audioCtx.state === 'suspended') {
-            try { await audioCtx.resume(); } catch (e) {}
-        }
-        return audioCtx;
-    };
-
-    const playBeep = async () => {
-        if (localStorage.getItem(storageKey) !== '1') return;
-        const ctx = await ensureAudio();
-        if (!ctx) return;
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.type = 'sine';
-        o.frequency.value = 880;
-        g.gain.value = 0.06;
-        o.connect(g);
-        g.connect(ctx.destination);
-        o.start();
-        setTimeout(() => { o.stop(); }, 180);
-    };
-
-    window.enableLiveChatAlerts = async () => {
-        if (!('Notification' in window)) {
-            alert('This browser does not support notifications.');
-            return;
-        }
-        const permission = await Notification.requestPermission();
-        if (permission === 'granted') {
-            localStorage.setItem(storageKey, '1');
-            await ensureAudio();
-            new Notification('Live chat alerts enabled', { body: 'You will be notified about new escalations.' });
-        } else {
-            localStorage.removeItem(storageKey);
-        }
-    };
-
-    window.testLiveChatAlert = async () => {
-        if (!('Notification' in window)) return;
-        const permission = Notification.permission === 'granted'
-            ? 'granted'
-            : await Notification.requestPermission();
-        if (permission === 'granted') {
-            localStorage.setItem(storageKey, '1');
-            new Notification('Test alert', { body: 'This is a sample notification.' });
-            playBeep();
-        }
-    };
-
-    Livewire.on('livechat-notify', (payload) => {
-        if (!payload) return;
-        const title = 'New live chat escalation';
-        const name = payload.visitor_name || 'Anonymous';
-        const body = payload.visitor_email ? `${name} (${payload.visitor_email})` : name;
-
-        if ('Notification' in window && Notification.permission === 'granted') {
-            const notification = new Notification(title, {
-                body,
-                tag: `livechat-${payload.conversation_id || ''}`,
-                data: payload,
-            });
-            notification.onclick = () => {
-                if (payload.link) {
-                    window.open(payload.link, '_blank');
-                }
-            };
-        }
-
-        playBeep();
-    });
-});
-</script>

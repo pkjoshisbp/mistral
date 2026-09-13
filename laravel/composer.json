@@ -12,6 +12,7 @@
         "geoip2/geoip2": "^3.2",
         "google/apiclient": "^2.15",
         "guzzlehttp/guzzle": "^7.2",
+        "laravel-notification-channels/webpush": "^9.0",
         "laravel/framework": "^10.10",
         "laravel/sanctum": "^3.3",
         "laravel/tinker": "^2.8",

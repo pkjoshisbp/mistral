@@ -26,6 +26,13 @@ class AuthenticatedSessionController extends Controller
         return view('auth.login');
     }
 
+    /** Return the current token without rotating it and invalidating other tabs. */
+    public function csrfToken(Request $request): \Illuminate\Http\JsonResponse
+    {
+        return response()->json(['token' => $request->session()->token()])
+            ->header('Cache-Control', 'no-store, private, max-age=0');
+    }
+
     /**
      * Handle an incoming authentication request.
      */

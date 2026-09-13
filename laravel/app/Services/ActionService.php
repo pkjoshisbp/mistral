@@ -33,15 +33,23 @@ class ActionService
         ]);
 
         try {
-            $useIntent = $this->aiAgent->useIntentAndRewrite();
-            $intentResult = $useIntent
-                ? $this->intentDetector->detectIntent($query, $organizationId)
-                : ['intent' => 'general_qna', 'confidence' => 0.0];
+            if (app(\App\Services\Widget\WidgetQueryRouting::class)->requestsHuman($query)
+                || data_get($context, 'intent_result.intent') === 'human_handoff') {
+                return ['type' => 'knowledge_base', 'intent' => ['intent' => 'human_handoff'], 'message' => 'Human handoff requested'];
+            }
+            $precomputedIntent = $context['intent_result'] ?? null;
+            $useIntent = is_array($precomputedIntent) || $this->aiAgent->useIntentAndRewrite();
+            $intentResult = is_array($precomputedIntent)
+                ? $precomputedIntent
+                : ($useIntent
+                    ? $this->intentDetector->detectIntent($query, $organizationId)
+                    : ['intent' => 'general_qna', 'confidence' => 0.0]);
 
             if (!is_array($intentResult['route_analysis'] ?? null)) {
                 $intentResult['route_analysis'] = $this->intentDetector->analyzeRoutePlan($query, $organizationId);
             }
 
+            $intentResult['routing_query'] = $query;
             $routeAnalysis = is_array($intentResult['route_analysis'] ?? null) ? $intentResult['route_analysis'] : [];
             $isPolicyOnlySupportQuery = (bool) ($routeAnalysis['policy_only'] ?? false)
                 && !(bool) ($routeAnalysis['requires_product_resolution'] ?? false);
@@ -197,6 +205,10 @@ class ActionService
                 continue;
             }
 
+            if (!$this->queryUnderstandingAllowsShopifyAction($action, $intentResult)) {
+                continue;
+            }
+
             // Skip if action type doesn't match intent (unless no specific types recommended)
             if (!empty($recommendedTypes) && !in_array($action->action_type, $recommendedTypes)) {
                 continue;
@@ -287,6 +299,10 @@ class ActionService
                             continue;
                         }
 
+                        if (!$this->queryUnderstandingAllowsShopifyAction($action, $intentResult)) {
+                            continue;
+                        }
+
                         // Skip if action type doesn't match intent (unless no specific types recommended)
                         if (!empty($recommendedTypes) && !in_array($action->action_type, $recommendedTypes)) {
                             continue;
@@ -350,6 +366,7 @@ class ActionService
             });
 
             if ($shopifyProductAction
+                && $this->queryUnderstandingAllowsShopifyAction($shopifyProductAction, $intentResult)
                 && !$this->isShopifyStoreInfoIntentQuery($queryLower)
                 && !$this->isLikelyOrderQuery($queryLower)) {
                 $matches[] = [
@@ -444,6 +461,20 @@ class ActionService
         }
 
         return ($body['query_type'] ?? null) === $queryType;
+    }
+
+    private function queryUnderstandingAllowsShopifyAction(OrganizationAction $action, array $intentResult): bool
+    {
+        $routing = app(\App\Services\Widget\WidgetQueryRouting::class);
+        $route = is_array($intentResult['route_analysis'] ?? null) ? $intentResult['route_analysis'] : [];
+        if ($this->isShopifyActionQueryType($action, 'products')) {
+            return $routing->allowsShopifyTarget($intentResult, 'shopify_products', $route, (string) ($intentResult['routing_query'] ?? ''));
+        }
+        if ($this->isShopifyActionQueryType($action, 'order') || $this->isShopifyActionQueryType($action, 'orders')) {
+            return $routing->allowsShopifyTarget($intentResult, 'shopify_orders', $route, (string) ($intentResult['routing_query'] ?? ''));
+        }
+        $targets = $intentResult['search_targets'] ?? null;
+        return !is_array($targets) || in_array('actions', $targets, true);
     }
 
     private function isShopifyStoreInfoIntentQuery(string $queryLower): bool

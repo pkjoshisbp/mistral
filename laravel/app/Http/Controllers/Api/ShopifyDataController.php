@@ -292,14 +292,9 @@ class ShopifyDataController extends Controller
                 return ['results' => $exactSkuResults, 'specific_match' => count($exactSkuResults) === 1];
             }
 
-            $looseSkuResults = $this->findProductsByLooseSku($skuCandidate);
-            if (count($looseSkuResults) === 1) {
-                return ['results' => $looseSkuResults, 'specific_match' => true];
-            }
-
-            if (!empty($looseSkuResults)) {
-                return ['results' => $looseSkuResults, 'specific_match' => false];
-            }
+            // An explicit SKU is an exact identifier. Do not turn a failed
+            // lookup into fuzzy keyword matches or unrelated catalog items.
+            return ['results' => [], 'specific_match' => false];
         }
 
         foreach ($this->extractSkuCandidates($original) as $skuCandidate) {
@@ -444,23 +439,7 @@ class ShopifyDataController extends Controller
 
     protected function findProductsByExactSku(string $skuCandidate): array
     {
-        $normalizedCandidate = strtolower(trim($skuCandidate));
-        if ($normalizedCandidate === '') {
-            return [];
-        }
-
-        $products = $this->shopifyService->getAllProducts(250);
-        $matches = array_values(array_filter($products, function ($product) use ($normalizedCandidate) {
-            foreach (is_array($product['skus'] ?? null) ? $product['skus'] : [] as $sku) {
-                if (strtolower(trim((string) $sku)) === $normalizedCandidate) {
-                    return true;
-                }
-            }
-
-            return false;
-        }));
-
-        return array_slice($matches, 0, 10);
+        return $this->shopifyService->findProductsByExactSku($skuCandidate);
     }
 
     protected function findProductsByLooseSku(string $skuCandidate): array

@@ -45,6 +45,9 @@
     <!-- Right navbar links -->
     <ul class="navbar-nav ml-auto">
       @auth
+        @livewire('customer.new-chat-push-manager')
+      @endauth
+      @auth
       <!-- User Dropdown Menu -->
       <li class="nav-item dropdown">
         <a class="nav-link" data-toggle="dropdown" href="#" role="button">

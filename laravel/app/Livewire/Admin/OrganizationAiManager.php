@@ -27,10 +27,14 @@ class OrganizationAiManager extends Component
     public $intentLlmTopP = 0.85;
     public $intentLlmRepeatPenalty = 1.05;
     public $orgType;
+    public $notifyNewChatEnabled = false;
     public $notifyChatEmailEnabled = false;
     public $notifyChatEmails = '';
     public $notifyChatEmailMode = 'immediate';
     public $notifyChatEmailIntervalMinutes = 10;
+    public $widgetFeedbackEnabled = true;
+    public $notifyVisitorOnAgentReply = false;
+    public $agentReplyVisitorEmailInactiveMinutes = 30;
     public $leadNotifyEnabled = false;
     public $leadNotifyEmails = '';
     public $leadNotifyWebhookUrl = '';
@@ -94,8 +98,12 @@ class OrganizationAiManager extends Component
         'queryTranslationMap' => 'nullable|string|max:12000',
         'queryAliasMap' => 'nullable|string|max:12000',
         'scopeInstruction' => 'nullable|string|max:2000',
+        'notifyNewChatEnabled' => 'boolean',
         'notifyChatEmailMode' => 'required|in:immediate,digest',
         'notifyChatEmailIntervalMinutes' => 'required|integer|min:1|max:120',
+        'widgetFeedbackEnabled' => 'boolean',
+        'notifyVisitorOnAgentReply' => 'boolean',
+        'agentReplyVisitorEmailInactiveMinutes' => 'required|integer|min:0|max:10080',
         'escalationEmailConfidenceThreshold' => 'required|numeric|min:0|max:1'
     ];
 
@@ -147,10 +155,16 @@ class OrganizationAiManager extends Component
         $this->assistantDisplayName = $settings['assistant_display_name'] ?? 'AI Assistant';
 
         $this->orgType = $settings['org_type'] ?? null;
+        $this->notifyNewChatEnabled = (bool) ($settings['notify_new_chat_enabled'] ?? false);
         $this->notifyChatEmailEnabled = (bool) ($settings['notify_chat_email_enabled'] ?? false);
         $this->notifyChatEmails = $this->keywordsToString($settings['notify_chat_emails'] ?? []);
         $this->notifyChatEmailMode = $settings['notify_chat_email_mode'] ?? 'immediate';
         $this->notifyChatEmailIntervalMinutes = (int) ($settings['notify_chat_email_interval_minutes'] ?? 10);
+        $this->widgetFeedbackEnabled = array_key_exists('widget_feedback_enabled', $settings)
+            ? (bool) $settings['widget_feedback_enabled']
+            : true;
+        $this->notifyVisitorOnAgentReply = (bool) ($settings['notify_visitor_on_agent_reply'] ?? false);
+        $this->agentReplyVisitorEmailInactiveMinutes = (int) ($settings['agent_reply_visitor_email_inactive_minutes'] ?? 30);
         $this->leadNotifyEnabled = (bool) ($settings['lead_notify_enabled'] ?? false);
         $this->leadNotifyEmails = $this->keywordsToString($settings['lead_notify_emails'] ?? []);
         $this->leadNotifyWebhookUrl = $settings['lead_notify_webhook_url'] ?? '';
@@ -362,6 +376,8 @@ class OrganizationAiManager extends Component
     private function getOpenAiModelOptions(): array
     {
         $models = [
+            'gpt-5.4-mini' => 'GPT-5.4 mini',
+            'gpt-5.4' => 'GPT-5.4',
             'gpt-5-mini' => 'GPT-5 mini (Current default)',
             'gpt-5.1-mini' => 'GPT-5.1 mini (requires account access)',
             'gpt-5' => 'GPT-5',
@@ -436,10 +452,14 @@ class OrganizationAiManager extends Component
                 $currentSettings['org_type'] = $this->orgType;
             }
 
+            $currentSettings['notify_new_chat_enabled'] = (bool) $this->notifyNewChatEnabled;
             $currentSettings['notify_chat_email_enabled'] = (bool) $this->notifyChatEmailEnabled;
             $currentSettings['notify_chat_emails'] = $this->stringToKeywords($this->notifyChatEmails ?? '');
             $currentSettings['notify_chat_email_mode'] = $this->notifyChatEmailMode ?? 'immediate';
             $currentSettings['notify_chat_email_interval_minutes'] = (int) ($this->notifyChatEmailIntervalMinutes ?? 10);
+            $currentSettings['widget_feedback_enabled'] = (bool) $this->widgetFeedbackEnabled;
+            $currentSettings['notify_visitor_on_agent_reply'] = (bool) $this->notifyVisitorOnAgentReply;
+            $currentSettings['agent_reply_visitor_email_inactive_minutes'] = (int) ($this->agentReplyVisitorEmailInactiveMinutes ?? 30);
             $currentSettings['lead_notify_enabled'] = (bool) $this->leadNotifyEnabled;
             $currentSettings['lead_notify_emails'] = $this->stringToKeywords($this->leadNotifyEmails ?? '');
             $currentSettings['lead_notify_webhook_url'] = trim((string) $this->leadNotifyWebhookUrl) ?: null;
@@ -543,6 +563,7 @@ class OrganizationAiManager extends Component
             unset($currentSettings['route_signal_keywords']);
             unset($currentSettings['query_translation_map']);
             unset($currentSettings['query_alias_map']);
+            unset($currentSettings['notify_new_chat_enabled']);
             unset($currentSettings['notify_chat_email_enabled']);
             unset($currentSettings['notify_chat_emails']);
             

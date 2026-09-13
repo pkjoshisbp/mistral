@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Analytics;
 use App\Models\Organization;
+use App\Services\LocationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -30,6 +31,11 @@ class AnalyticsController extends Controller
             $sessionId = $request->input('session_id') ?: 'session_' . Str::random(16);
             
             $userAgent = Str::limit((string) $request->userAgent(), 255, '');
+            $locationData = app(LocationService::class)->getRequestLocation($request, [
+                'country' => $request->input('country'),
+                'region' => $request->input('region'),
+                'city' => $request->input('city'),
+            ]);
 
             $data = [
                 'organization_id' => $orgId,
@@ -40,10 +46,10 @@ class AnalyticsController extends Controller
                 'page_title' => $request->input('page_title'),
                 'referrer' => $request->input('referrer'),
                 'user_agent' => $userAgent,
-                'ip_address' => $request->ip(),
-                'country' => $request->input('country'),
-                'region' => $request->input('region'),
-                'city' => $request->input('city'),
+                'ip_address' => $locationData['ip'] ?? $request->ip(),
+                'country' => $locationData['country'] ?? null,
+                'region' => $locationData['region'] ?? null,
+                'city' => $locationData['city'] ?? null,
                 'event_data' => $request->input('event_data', []),
                 'time_on_page' => $request->input('time_on_page', 0)
             ];

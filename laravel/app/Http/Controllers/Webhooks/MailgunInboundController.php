@@ -66,7 +66,7 @@ class MailgunInboundController extends Controller
 
         $senderName = $this->extractSenderName($from, $senderEmail);
 
-        ChatMessage::create([
+        $agentMessage = ChatMessage::create([
             'conversation_id' => $conversation->id,
             'sender_type' => 'agent',
             'sender_name' => $senderName,
@@ -84,6 +84,8 @@ class MailgunInboundController extends Controller
             'agent_last_active_at' => now(),
             'last_activity_at' => now(),
         ]);
+
+        app(\App\Services\AgentReplyVisitorNotificationService::class)->notify($conversation, $agentMessage);
 
         Log::info('Mailgun inbound message stored', [
             'conversation_id' => $conversation->conversation_id,

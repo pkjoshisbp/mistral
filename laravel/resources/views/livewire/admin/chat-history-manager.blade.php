@@ -207,7 +207,7 @@ document.addEventListener('DOMContentLoaded', function () {
     });
     // When modal is dismissed via backdrop/ESC, sync Livewire state
     $(document).on('hidden.bs.modal', '#chatConvModal', function () {
-        var component = window.Livewire && document.querySelector('[wire\\:id]');
+        var component = window.Livewire && this.closest('[wire\\:id]');
         if (component) {
             var id = component.getAttribute('wire:id');
             if (id) Livewire.find(id).call('closeConversationModal');
@@ -228,7 +228,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     });
     $(document).on('hidden.bs.modal', '#debugModal', function () {
-        var component = window.Livewire && document.querySelector('[wire\\:id]');
+        var component = window.Livewire && this.closest('[wire\\:id]');
         if (component) {
             var id = component.getAttribute('wire:id');
             if (id) Livewire.find(id).call('closeDebugModal');
@@ -667,6 +667,28 @@ document.addEventListener('DOMContentLoaded', function () {
                     $widgetFeedbackEntries = collect(data_get($modalConversation->metadata, 'widget_feedback', []))
                         ->filter(fn ($entry) => is_array($entry))
                         ->sortByDesc(fn ($entry) => $entry['submitted_at'] ?? null)
+                        ->reduce(function ($kept, $entry) {
+                            $signature = implode('|', [
+                                !empty($entry['helpful']) ? '1' : '0',
+                                (string) ($entry['feedback'] ?? ''),
+                                (string) ($entry['message'] ?? ''),
+                                (string) ($entry['page_url'] ?? ''),
+                            ]);
+                            $submittedAt = rescue(fn () => \Carbon\Carbon::parse($entry['submitted_at'] ?? null), null, report: false);
+                            $isRapidDuplicate = $kept->contains(function ($existing) use ($signature, $submittedAt) {
+                                if (($existing['_signature'] ?? '') !== $signature || !$submittedAt) {
+                                    return false;
+                                }
+                                $existingAt = $existing['_submitted_at'] ?? null;
+                                return $existingAt && abs($existingAt->diffInSeconds($submittedAt, false)) <= 30;
+                            });
+                            if (!$isRapidDuplicate) {
+                                $entry['_signature'] = $signature;
+                                $entry['_submitted_at'] = $submittedAt;
+                                $kept->push($entry);
+                            }
+                            return $kept;
+                        }, collect())
                         ->values();
                 @endphp
                 @if($widgetFeedbackEntries->isNotEmpty())

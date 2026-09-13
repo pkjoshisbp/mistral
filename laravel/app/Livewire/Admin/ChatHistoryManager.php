@@ -135,7 +135,7 @@ class ChatHistoryManager extends Component
         $agent = Auth::user();
         $agentName = $agent?->name ?: 'Support Agent';
 
-        ChatMessage::create([
+        $agentMessage = ChatMessage::create([
             'conversation_id' => $conversation->id,
             'sender_type' => 'agent',
             'sender_name' => $agentName,
@@ -147,7 +147,9 @@ class ChatHistoryManager extends Component
         ]);
 
         $conversation->update([
-            'status' => 'agent',
+            // chat_conversations.status is the lifecycle state; human control is
+            // represented separately by agent_status.
+            'status' => 'active',
             'agent_status' => 'agent_active',
             'assigned_agent_id' => $conversation->assigned_agent_id ?: $agent?->id,
             'agent_assigned_at' => $conversation->agent_assigned_at ?: now(),
@@ -155,8 +157,11 @@ class ChatHistoryManager extends Component
             'last_activity_at' => now(),
         ]);
 
+        $visitorNotificationService = app(\App\Services\AgentReplyVisitorNotificationService::class);
+        $visitorNotification = $visitorNotificationService->notify($conversation, $agentMessage);
+
         $this->replyMessage[$conversationId] = '';
-        session()->flash('success', 'Agent reply sent.');
+        session()->flash('success', $visitorNotificationService->successMessage($visitorNotification));
     }
 
     public function deleteConversation(int $conversationId)

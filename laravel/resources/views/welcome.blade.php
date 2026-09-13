@@ -7,9 +7,96 @@
 @endphp
 <style>
     .hero-section {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        position: relative;
+        isolation: isolate;
+        display: flex;
+        min-height: clamp(540px, 48vw, 690px);
+        align-items: center;
+        overflow: hidden;
+        background-color: #5668da;
+        background-image: url('{{ asset('images/ai-chat-support-hero-image.webp') }}');
+        background-position: center;
+        background-repeat: no-repeat;
+        background-size: cover;
         color: white;
-        padding: 100px 0;
+        padding: 5rem 0;
+    }
+    .hero-section::before {
+        position: absolute;
+        z-index: -1;
+        inset: 0;
+        background: linear-gradient(
+            90deg,
+            rgba(45, 79, 196, 0.34) 0%,
+            rgba(45, 79, 196, 0.12) 43%,
+            rgba(45, 79, 196, 0) 64%
+        );
+        content: '';
+        pointer-events: none;
+    }
+    .hero-copy {
+        max-width: 650px;
+    }
+    .hero-copy h1 {
+        max-width: 630px;
+        font-weight: 600;
+        line-height: 1.14;
+        text-wrap: balance;
+    }
+    .hero-copy .lead {
+        max-width: 620px;
+        line-height: 1.55;
+    }
+    .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+    }
+    .hero-actions .btn {
+        margin: 0 !important;
+    }
+    @media (max-width: 991.98px) {
+        .hero-section {
+            min-height: 580px;
+            background-position: 62% center;
+        }
+        .hero-copy {
+            max-width: 56%;
+        }
+    }
+    @media (max-width: 767.98px) {
+        .hero-section {
+            min-height: 620px;
+            align-items: flex-end;
+            background-position: 68% center;
+            padding: 3rem 0;
+        }
+        .hero-section::before {
+            background: linear-gradient(
+                180deg,
+                rgba(45, 69, 176, 0.12) 0%,
+                rgba(45, 69, 176, 0.5) 38%,
+                rgba(39, 49, 139, 0.94) 100%
+            );
+        }
+        .hero-copy {
+            max-width: 100%;
+        }
+        .hero-copy h1 {
+            font-size: clamp(2rem, 9vw, 2.75rem);
+        }
+        .hero-copy .lead {
+            font-size: 1.05rem;
+        }
+    }
+    @media (max-width: 419.98px) {
+        .hero-actions {
+            align-items: stretch;
+            flex-direction: column;
+        }
+        .hero-actions .btn {
+            width: 100%;
+        }
     }
     .feature-card {
         border: none;
@@ -157,13 +244,13 @@
 
     <!-- Hero Section -->
     <section class="hero-section">
-        <div class="container text-center">
-            <h1 class="display-4 mb-4">{{ __('common.hero_title') }}</h1>
-            <p class="lead mb-5">{{ __('common.hero_subtitle') }}</p>
-            <div class="row justify-content-center">
-                <div class="col-md-6">
+        <div class="container">
+            <div class="hero-copy">
+                <h1 class="display-4 mb-4">{{ __('common.hero_title') }}</h1>
+                <p class="lead mb-4">{{ __('common.hero_subtitle') }}</p>
+                <div class="hero-actions">
                     @guest
-                        <a href="{{ route('login') }}" class="btn btn-light btn-lg me-3">
+                        <a href="{{ route('login') }}" class="btn btn-light btn-lg">
                             <i class="fas fa-sign-in-alt me-2"></i>{{ __('common.login') }}
                         </a>
                         <a href="{{ route('register') }}" class="btn btn-outline-light btn-lg">

@@ -137,6 +137,11 @@ class IndianArtZoneWidgetBehavior implements OrganizationWidgetBehavior
         return is_array($match) && (($match['match_source'] ?? '') === self::SELLER_MATCH_SOURCE);
     }
 
+    public function shouldPreserveFaqContacts(?array $match): bool
+    {
+        return $this->shouldSkipFaqPolish($match);
+    }
+
     public function shouldSuppressPromotionResponse(string $message): bool
     {
         return $this->isArtistSellingIntent($message);

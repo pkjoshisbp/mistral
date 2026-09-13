@@ -289,6 +289,15 @@
                                         <small class="form-text text-muted">How long to keep chat history in the browser (1–168 hours). Default 24.</small>
                                     </div>
                                 </div>
+                                <div class="col-md-6">
+                                    <div class="form-group">
+                                        <div class="custom-control custom-switch mt-4 pt-2">
+                                            <input type="checkbox" class="custom-control-input" id="widget_feedback_enabled" wire:model="widget_feedback_enabled">
+                                            <label class="custom-control-label" for="widget_feedback_enabled">Ask “Was this helpful?” after replies</label>
+                                        </div>
+                                        <small class="form-text text-muted">Turn this off to hide the feedback prompt and comment box from this organization’s widget.</small>
+                                    </div>
+                                </div>
                             </div>
 
                             <div class="alert alert-secondary">
@@ -430,15 +439,23 @@
                     </div>
                 </div>
 
-                <!-- Chat Email Notifications -->
+                <!-- Chat Notifications -->
                 <div class="col-lg-6">
                     <div class="card card-info card-outline">
                         <div class="card-header">
                             <h3 class="card-title">
-                                <i class="fas fa-envelope"></i> Chat Email Notifications
+                                <i class="fas fa-bell"></i> Chat Notifications
                             </h3>
                         </div>
                         <div class="card-body">
+                            <div class="form-group">
+                                <div class="custom-control custom-switch">
+                                    <input type="checkbox" class="custom-control-input" id="notify_new_chat_enabled" wire:model="notify_new_chat_enabled" onclick="if (this.checked) window.enableNewChatPushNotifications?.()">
+                                    <label class="custom-control-label" for="notify_new_chat_enabled">Alert me when a visitor starts a new AI chat</label>
+                                </div>
+                                <small class="form-text text-muted">Sends a push notification even when the customer panel and browser are closed. Allow notifications once on each device; clicking an alert opens Live Chats after login so an agent can take over.</small>
+                            </div>
+                            <hr>
                             <div class="form-group">
                                 <div class="custom-control custom-switch">
                                     <input type="checkbox" class="custom-control-input" id="notify_chat_email_enabled" wire:model="notify_chat_email_enabled">
@@ -462,6 +479,22 @@
                                 <label for="notify_chat_emails">Notification Emails</label>
                                 <textarea wire:model.defer="notify_chat_emails" class="form-control" id="notify_chat_emails" rows="2" placeholder="owner@example.com, support@example.com"></textarea>
                                 <small class="form-text text-muted">Only sent when enabled. Use comma-separated emails.</small>
+                            </div>
+                            <hr>
+                            <div class="form-group">
+                                <div class="custom-control custom-switch">
+                                    <input type="checkbox" class="custom-control-input" id="notify_visitor_on_agent_reply" wire:model="notify_visitor_on_agent_reply">
+                                    <label class="custom-control-label" for="notify_visitor_on_agent_reply">Email the visitor when a human agent replies</label>
+                                </div>
+                                <small class="form-text text-muted">Uses the visitor email captured by the widget. Agent replies remain visible in the widget as usual.</small>
+                            </div>
+                            <div class="form-group">
+                                <label for="agent_reply_visitor_email_inactive_minutes">Minimum visitor inactivity (minutes)</label>
+                                <input type="number" min="0" max="10080" class="form-control @error('agent_reply_visitor_email_inactive_minutes') is-invalid @enderror" id="agent_reply_visitor_email_inactive_minutes" wire:model.defer="agent_reply_visitor_email_inactive_minutes">
+                                @error('agent_reply_visitor_email_inactive_minutes')
+                                    <span class="invalid-feedback d-block">{{ $message }}</span>
+                                @enderror
+                                <small class="form-text text-muted">Recommended: 30. Use 0 to email on every human reply.</small>
                             </div>
                         </div>
                     </div>

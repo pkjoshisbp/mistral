@@ -802,6 +802,9 @@ Route::middleware(['auth', 'customer'])->prefix('customer')->name('customer.')->
     Route::get('/subscription', function () {
         return view('customer.subscription');
     })->name('subscription');
+
+    Route::post('/push-subscriptions', [\App\Http\Controllers\Customer\PushSubscriptionController::class, 'store'])->name('push-subscriptions.store');
+    Route::delete('/push-subscriptions', [\App\Http\Controllers\Customer\PushSubscriptionController::class, 'destroy'])->name('push-subscriptions.destroy');
     
     // All other customer routes require an organization
     Route::middleware(['user.has.organization'])->group(function () {

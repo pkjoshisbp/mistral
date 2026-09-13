@@ -14,6 +14,10 @@ use Illuminate\Support\Facades\Route;
 // Apply security headers to all authentication routes
 Route::middleware('security.headers')->group(function () {
 
+// Available even if another tab has already logged in; never cache a session token.
+Route::get('auth/csrf-token', [AuthenticatedSessionController::class, 'csrfToken'])
+    ->middleware('throttle:60,1')->name('auth.csrf-token');
+
 Route::middleware('guest')->group(function () {
     Route::get('register', [RegisteredUserController::class, 'create'])
                 ->name('register');

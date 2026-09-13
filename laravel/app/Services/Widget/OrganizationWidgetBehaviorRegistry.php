@@ -2,17 +2,62 @@
 
 namespace App\Services\Widget;
 
+use App\Models\ChatConversation;
 use App\Models\Organization;
 use App\Services\Widget\Behaviors\IndianArtZoneWidgetBehavior;
+use App\Services\Widget\Behaviors\VedicInternationalSchoolWidgetBehavior;
 
 class OrganizationWidgetBehaviorRegistry
 {
+    private const PLATFORM_ORGANIZATION_SLUG = 'ai-chat-support';
+
     /** @var array<int, OrganizationWidgetBehavior> */
     private array $behaviors;
 
-    public function __construct(IndianArtZoneWidgetBehavior $indianArtZoneBehavior)
-    {
-        $this->behaviors = [$indianArtZoneBehavior];
+    public function __construct(
+        IndianArtZoneWidgetBehavior $indianArtZoneBehavior,
+        ?VedicInternationalSchoolWidgetBehavior $vedicInternationalSchoolBehavior = null
+    ) {
+        $this->behaviors = [
+            $indianArtZoneBehavior,
+            $vedicInternationalSchoolBehavior ?? new VedicInternationalSchoolWidgetBehavior,
+        ];
+    }
+
+    public function routeIncomingOrganization(
+        Organization $requestedOrganization,
+        string $message,
+        string $sessionId,
+        ?string $sourceOrganizationSlug = null
+    ): ?Organization {
+        if (strtolower(trim((string) $requestedOrganization->slug)) !== self::PLATFORM_ORGANIZATION_SLUG) {
+            return null;
+        }
+
+        $sourceSlug = strtolower(trim((string) $sourceOrganizationSlug));
+        if ($sourceSlug === '' || $sourceSlug === self::PLATFORM_ORGANIZATION_SLUG) {
+            return null;
+        }
+
+        $sourceOrganization = Organization::query()
+            ->where('slug', $sourceSlug)
+            ->where('is_active', true)
+            ->first();
+
+        if (! $sourceOrganization || $sourceOrganization->id === $requestedOrganization->id) {
+            return null;
+        }
+
+        if (trim($sessionId) !== '' && ChatConversation::query()
+            ->where('organization_id', $sourceOrganization->id)
+            ->where('conversation_id', $sessionId)
+            ->exists()) {
+            return $sourceOrganization;
+        }
+
+        return $this->shouldRouteAttributedMessageToSource($message)
+            ? $sourceOrganization
+            : null;
     }
 
     public function preferredFaqMatch(Organization $organization, string $message): ?array
@@ -57,6 +102,11 @@ class OrganizationWidgetBehaviorRegistry
         return $this->behaviorFor($organization)?->shouldSkipFaqPolish($match) ?? false;
     }
 
+    public function shouldPreserveFaqContacts(Organization $organization, ?array $match): bool
+    {
+        return $this->behaviorFor($organization)?->shouldPreserveFaqContacts($match) ?? false;
+    }
+
     public function shouldSuppressPromotionResponse(Organization $organization, string $message): bool
     {
         return $this->behaviorFor($organization)?->shouldSuppressPromotionResponse($message) ?? false;
@@ -90,5 +140,23 @@ class OrganizationWidgetBehaviorRegistry
         }
 
         return null;
+    }
+
+    private function shouldRouteAttributedMessageToSource(string $message): bool
+    {
+        $query = mb_strtolower(trim(strip_tags($message)));
+        $query = trim((string) preg_replace('/\s+/', ' ', $query));
+        if ($query === '') {
+            return false;
+        }
+
+        if (preg_match('/^(?:hi+|hello+|hey+|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you|bye|goodbye)[!.\s]*$/u', $query)) {
+            return false;
+        }
+
+        return ! (bool) preg_match(
+            '/\b(ai\s+chat\s+support|chatbot|chat\s+bot|chat\s+widget|customer\s+panel|admin\s+panel|api\s+integration|install(?:ing|ation)?\s+(?:the\s+)?widget|widget\s+(?:setup|installation|integration)|subscription|token\s+credits?|usage\s+credits?|pricing\s+plans?)\b/u',
+            $query
+        );
     }
 }

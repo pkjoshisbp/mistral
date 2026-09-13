@@ -35,4 +35,23 @@ class AiAgentServiceTimeoutTest extends TestCase
         $this->assertSame(3600, $options['max_completion_tokens']);
         $this->assertSame('low', $options['reasoning_effort']);
     }
+
+    public function test_gpt_five_four_chat_options_accept_low_reasoning_effort(): void
+    {
+        config(['openai.max_completion_tokens' => 4096]);
+
+        $service = new AiAgentService();
+        $method = new ReflectionMethod($service, 'buildOpenAiChatOptions');
+        $method->setAccessible(true);
+
+        $options = $method->invoke($service, 'gpt-5.4-mini', [
+            'max_completion_tokens' => 800,
+            'reasoning_effort' => 'low',
+            'response_format' => ['type' => 'json_object'],
+        ]);
+
+        $this->assertSame(800, $options['max_completion_tokens']);
+        $this->assertSame('low', $options['reasoning_effort']);
+        $this->assertSame(['type' => 'json_object'], $options['response_format']);
+    }
 }

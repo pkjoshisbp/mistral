@@ -12,7 +12,7 @@
         </div>
     @endif
 
-    <form method="POST" action="{{ route('login') }}" class="mt-2">
+    <form id="login-form" method="POST" action="{{ route('login') }}" class="mt-2">
         @csrf
 
         <!-- Email Address -->
@@ -102,7 +102,7 @@
 
     <script>
     document.addEventListener('DOMContentLoaded', function() {
-        const form = document.querySelector('form');
+        const form = document.getElementById('login-form');
         const emailInput = document.getElementById('email');
         const passwordInput = document.getElementById('password');
         const otpSection = document.getElementById('otp-section');
@@ -163,9 +163,30 @@
             input.value = value;
         }
 
-        // Handle form submission: always submit natively first so server validates credentials before OTP
+        let submitting = false;
+        async function refreshCsrfToken() {
+            const response = await fetch(@json(route('auth.csrf-token', [], false)), {
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: { 'Accept': 'application/json' }
+            });
+            if (!response.ok) throw new Error('Could not refresh the login session.');
+            const data = await response.json();
+            if (typeof data.token !== 'string' || !data.token) throw new Error('Missing session token.');
+            setHiddenField('_token', data.token);
+            document.querySelector('meta[name="csrf-token"]').content = data.token;
+        }
+
+        // A restored page may retain the disabled button from its previous submission.
+        window.addEventListener('pageshow', function () {
+            submitting = false;
+            showSpinner(false);
+        });
+
+        // Refresh an expired/changed session before sending credentials, keeping CSRF validation enabled.
         form.addEventListener('submit', async function(e) {
             e.preventDefault();
+            if (submitting) return;
             
             const email = emailInput.value;
             const password = passwordInput.value;
@@ -189,13 +210,22 @@
                     setHiddenField('remember_device', '1');
                 }
             }
+            submitting = true;
             showSpinner(true);
-            form.submit();
+            try {
+                await refreshCsrfToken();
+                HTMLFormElement.prototype.submit.call(form);
+            } catch (error) {
+                submitting = false;
+                showSpinner(false);
+                alert('Unable to refresh your login session. Please check your connection and try again.');
+            }
         });
 
         async function sendOTP(email) {
             try {
                 showSpinner(true);
+                await refreshCsrfToken();
                 const response = await fetch('/auth/send-otp', {
                     method: 'POST',
                     headers: {

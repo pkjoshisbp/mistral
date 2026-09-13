@@ -312,15 +312,21 @@
                                                 </div>
                                             </div>
 
-                                            <!-- Chat Email Notifications -->
+                                            <!-- Chat Notifications -->
                                             <div class="card mb-3">
                                                 <div class="card-header">
                                                     <strong>
-                                                        <i class="fas fa-envelope me-1"></i>
-                                                        Chat Email Notifications
+                                                        <i class="fas fa-bell me-1"></i>
+                                                        Chat Notifications
                                                     </strong>
                                                 </div>
                                                 <div class="card-body">
+                                                    <div class="form-check form-switch mb-2">
+                                                        <input class="form-check-input" type="checkbox" wire:model="notifyNewChatEnabled" id="notifyNewChatEnabled">
+                                                        <label class="form-check-label" for="notifyNewChatEnabled">Alert this client when a visitor starts a new AI chat</label>
+                                                    </div>
+                                                    <small class="text-muted d-block">The client receives push alerts even when their panel and browser are closed. Each client device must grant browser permission once. Alerts open Live Chats after login for agent takeover.</small>
+                                                    <hr>
                                                     <div class="form-check form-switch mb-2">
                                                         <input class="form-check-input" type="checkbox" wire:model="notifyChatEmailEnabled" id="notifyChatEmailEnabled">
                                                         <label class="form-check-label" for="notifyChatEmailEnabled">Enable chat email notifications</label>
@@ -341,6 +347,24 @@
                                                     <label class="form-label fw-bold">Notification Emails</label>
                                                     <textarea wire:model.defer="notifyChatEmails" class="form-control" rows="2" placeholder="owner@example.com, support@example.com"></textarea>
                                                     <small class="text-muted">Only sent when enabled. Use comma-separated emails.</small>
+                                                    <hr>
+                                                    <div class="form-check form-switch mb-2">
+                                                        <input class="form-check-input" type="checkbox" wire:model.defer="widgetFeedbackEnabled" id="widgetFeedbackEnabled">
+                                                        <label class="form-check-label" for="widgetFeedbackEnabled">Ask “Was this helpful?” after widget replies</label>
+                                                    </div>
+                                                    <small class="text-muted d-block">Turn this off to hide the feedback prompt and comment box for this organization.</small>
+                                                    <hr>
+                                                    <div class="form-check form-switch mb-2">
+                                                        <input class="form-check-input" type="checkbox" wire:model.defer="notifyVisitorOnAgentReply" id="notifyVisitorOnAgentReply">
+                                                        <label class="form-check-label" for="notifyVisitorOnAgentReply">Email the visitor when a human agent replies</label>
+                                                    </div>
+                                                    <small class="text-muted d-block mb-2">Uses the visitor email captured by the widget. Agent replies remain visible in the widget.</small>
+                                                    <label class="form-label fw-bold" for="agentReplyVisitorEmailInactiveMinutes">Minimum visitor inactivity (minutes)</label>
+                                                    <input type="number" min="0" max="10080" id="agentReplyVisitorEmailInactiveMinutes" wire:model.defer="agentReplyVisitorEmailInactiveMinutes" class="form-control @error('agentReplyVisitorEmailInactiveMinutes') is-invalid @enderror">
+                                                    @error('agentReplyVisitorEmailInactiveMinutes')
+                                                        <div class="invalid-feedback">{{ $message }}</div>
+                                                    @enderror
+                                                    <small class="text-muted">Recommended: 30. Use 0 to email on every human reply.</small>
                                                 </div>
                                             </div>
 

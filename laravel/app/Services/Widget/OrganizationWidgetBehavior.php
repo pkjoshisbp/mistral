@@ -27,6 +27,8 @@ interface OrganizationWidgetBehavior
 
     public function shouldSkipFaqPolish(?array $match): bool;
 
+    public function shouldPreserveFaqContacts(?array $match): bool;
+
     public function shouldSuppressPromotionResponse(string $message): bool;
 
     public function answerFamilyLabels(string $text): array;

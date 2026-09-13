@@ -2,6 +2,8 @@
 
 namespace App\Providers;
 
+use App\Models\ChatConversation;
+use App\Observers\ChatConversationObserver;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -22,6 +24,6 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        //
+        ChatConversation::observe(ChatConversationObserver::class);
     }
 }

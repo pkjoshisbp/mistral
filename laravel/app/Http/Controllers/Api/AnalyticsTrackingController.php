@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Analytics;
 use App\Models\Organization;
+use App\Services\LocationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 
@@ -55,6 +56,9 @@ class AnalyticsTrackingController extends Controller
                 'page_title' => 'nullable|string',
                 'referrer' => 'nullable|string',
                 'user_agent' => 'nullable|string',
+                'country' => 'nullable|string',
+                'region' => 'nullable|string',
+                'city' => 'nullable|string',
                 'event_data' => 'nullable|array',
                 'timestamp' => 'required|date',
                 'time_on_page' => 'nullable|numeric|min:0'
@@ -75,8 +79,12 @@ class AnalyticsTrackingController extends Controller
             $sessionId = $this->getSessionId($request);
 
             // Get IP and location data
-            $ipAddress = $request->ip();
-            $locationData = $this->getLocationFromIP($ipAddress);
+            $locationData = app(LocationService::class)->getRequestLocation($request, [
+                'country' => $validated['country'] ?? null,
+                'region' => $validated['region'] ?? null,
+                'city' => $validated['city'] ?? null,
+            ]);
+            $ipAddress = $locationData['ip'] ?? $request->ip();
 
             $pageUrl = Str::limit((string) ($validated['page_url'] ?? config('app.url')), 4000, '');
             $pageTitle = Str::limit((string) ($validated['page_title'] ?? ''), 1000, '');
@@ -145,41 +153,6 @@ class AnalyticsTrackingController extends Controller
         }
 
         return $sessionId;
-    }
-
-    private function getLocationFromIP($ipAddress)
-    {
-        // Skip location lookup for local IPs
-        if ($ipAddress === '127.0.0.1' || $ipAddress === '::1' || 
-            filter_var($ipAddress, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
-            return [
-                'country' => 'Local',
-                'region' => 'Local',
-                'city' => 'Local'
-            ];
-        }
-
-        try {
-            // Use a free IP geolocation service
-            $response = file_get_contents("http://ip-api.com/json/{$ipAddress}?fields=status,country,regionName,city");
-            $data = json_decode($response, true);
-
-            if ($data && $data['status'] === 'success') {
-                return [
-                    'country' => $data['country'] ?? null,
-                    'region' => $data['regionName'] ?? null,
-                    'city' => $data['city'] ?? null
-                ];
-            }
-        } catch (\Exception $e) {
-            \Log::warning('Failed to get location for IP: ' . $ipAddress);
-        }
-
-        return [
-            'country' => null,
-            'region' => null,
-            'city' => null
-        ];
     }
 
     private function calculateTimeOnPage(Request $request)

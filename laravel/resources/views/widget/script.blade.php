@@ -46,6 +46,8 @@
             this.feedbackDelayMs = 8000;
             this.feedbackTimer = null;
             this.feedbackSubmitted = false;
+            this.feedbackSubmitting = false;
+            this.feedbackSubmissionId = null;
             this.suppressNextFeedbackPrompt = false;
             this.lastBotMessageForFeedback = '';
             this.init();
@@ -545,7 +547,7 @@
 
                     ${this.config.brandingEnabled && this.config.brandingBadge && !this.config.standardAttribution ? `
                         <div class="ai-chat-badge" style="position:absolute; ${this.config.position.includes('bottom') ? 'bottom: -20px;' : 'top: -20px;'} ${this.config.position.includes('right') ? 'right: 0;' : 'left: 0;'} opacity: 0.7;">
-                            <a href="https://ai-chat.support" target="_blank" rel="nofollow noopener noreferrer" aria-label="Powered by ai chat" style="display:inline-flex;align-items:center;text-decoration:none; font-size:11px; color:#111; font-family: 'Segoe UI', Helvetica, Arial, sans-serif;">
+                            <a href="${this.config.attributionUrl || 'https://ai-chat.support'}" target="_blank" rel="nofollow noopener noreferrer" aria-label="Powered by ai chat" style="display:inline-flex;align-items:center;text-decoration:none; font-size:11px; color:#111; font-family: 'Segoe UI', Helvetica, Arial, sans-serif;">
                                 Powered by ai chat
                             </a>
                         </div>
@@ -621,11 +623,11 @@
                         ${this.config.brandingEnabled ? `
                         <div class="ai-chat-branding" style="padding:6px 12px; background:#ffffff; border-top:1px solid #f0f0f0; text-align:center; font-size:11px; color:#111;">
                             ${this.config.standardAttribution ? `
-                                <a href="https://ai-chat.support" target="_blank" rel="noopener noreferrer nofollow" class="ai-chat-attribution-link" aria-label="App attribution" title="Powered by AI Chat Support" style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;line-height:1;text-decoration:none;overflow:hidden;border-radius:50%;background:#000000;box-shadow:0 1px 3px rgba(0,0,0,.24);font-family:Inter,'Segoe UI',Arial,sans-serif;font-size:9px;font-weight:700;color:#ffffff;letter-spacing:.2px;">
+                                <a href="${this.config.attributionUrl || 'https://ai-chat.support'}" target="_blank" rel="noopener noreferrer nofollow" class="ai-chat-attribution-link" aria-label="App attribution" title="Powered by AI Chat Support" style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;line-height:1;text-decoration:none;overflow:hidden;border-radius:50%;background:#000000;box-shadow:0 1px 3px rgba(0,0,0,.24);font-family:Inter,'Segoe UI',Arial,sans-serif;font-size:9px;font-weight:700;color:#ffffff;letter-spacing:.2px;">
                                     AI
                                 </a>
                             ` : `
-                                <a href="https://ai-chat.support" target="_blank" rel="noopener noreferrer" aria-label="Powered by ai chat" style="display:inline-flex;align-items:center;justify-content:center;text-decoration:none; color:#111; font-family: 'Segoe UI', Helvetica, Arial, sans-serif;">
+                                <a href="${this.config.attributionUrl || 'https://ai-chat.support'}" target="_blank" rel="noopener noreferrer" aria-label="Powered by ai chat" style="display:inline-flex;align-items:center;justify-content:center;text-decoration:none; color:#111; font-family: 'Segoe UI', Helvetica, Arial, sans-serif;">
                                     Powered by ai chat
                                 </a>
                             `}
@@ -981,6 +983,12 @@
         }
 
         scheduleFeedbackPrompt(content, sender = 'bot') {
+            if (this.config.feedbackEnabled === false) {
+                this.cancelFeedbackPromptTimer();
+                this.removeFeedbackPrompt();
+                return;
+            }
+
             if (sender !== 'bot' && sender !== 'agent') {
                 return;
             }
@@ -1008,6 +1016,11 @@
         }
 
         showFeedbackPrompt() {
+            if (this.config.feedbackEnabled === false) {
+                this.removeFeedbackPrompt();
+                return;
+            }
+
             const messagesContainer = document.getElementById(this.ids.messages);
             if (!messagesContainer || this.feedbackSubmitted) {
                 return;
@@ -1058,27 +1071,51 @@
         }
 
         async submitFeedback(helpful, feedback, promptElement) {
+            if (this.feedbackSubmitting || this.feedbackSubmitted) {
+                return;
+            }
+
+            this.feedbackSubmitting = true;
+            const submitButtons = promptElement?.querySelectorAll('button') || [];
+            submitButtons.forEach((button) => { button.disabled = true; });
+
+            const feedbackText = String(feedback || '').trim();
+            if (!this.feedbackSubmissionId) {
+                this.feedbackSubmissionId = (window.crypto && typeof window.crypto.randomUUID === 'function')
+                    ? window.crypto.randomUUID()
+                    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            }
+            const feedbackId = this.feedbackSubmissionId;
             const payload = {
                 session_id: this.sessionId,
                 helpful: !!helpful,
-                feedback: String(feedback || '').trim(),
+                feedback: feedbackText,
                 page_url: window.location.href,
                 message: this.lastBotMessageForFeedback || null,
+                feedback_id: feedbackId,
             };
 
             try {
-                await fetch(`${this.config.apiUrl}/widget/${this.config.orgId}/feedback`, {
+                const response = await fetch(`${this.config.apiUrl}/widget/${this.config.orgId}/feedback`, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
                     },
                     body: JSON.stringify(payload),
                 });
+
+                if (!response.ok) {
+                    throw new Error(`Feedback request failed with status ${response.status}`);
+                }
             } catch (error) {
                 console.warn('[AI Widget] Feedback submission failed:', error);
+                this.feedbackSubmitting = false;
+                submitButtons.forEach((button) => { button.disabled = false; });
+                return;
             }
 
             this.feedbackSubmitted = true;
+            this.feedbackSubmitting = false;
             this.cancelFeedbackPromptTimer();
 
             if (promptElement) {
@@ -1771,7 +1808,7 @@
                 // Proxy through our own server → no CSP issues
                 const controller = new AbortController();
                 const timeout = setTimeout(() => controller.abort(), 3000);
-                const resp = await fetch('/widget/geoip', {
+                const resp = await fetch(`${this.config.apiUrl}/widget/geoip`, {
                     signal: controller.signal,
                     headers: { 'Accept': 'application/json' }
                 });
@@ -1784,6 +1821,7 @@
                             city: data.city || tzCity,
                             region: data.region || tzRegion,
                             country: data.country || '',
+                            countryCode: data.countryCode || '',
                         };
                     }
                 }

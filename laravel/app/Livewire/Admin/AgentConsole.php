@@ -112,7 +112,7 @@ class AgentConsole extends Component
         $agent = Auth::user();
         $agentName = $agent?->name ?: 'Support Agent';
 
-        ChatMessage::create([
+        $agentMessage = ChatMessage::create([
             'conversation_id' => $conversation->id,
             'sender_type' => 'agent',
             'sender_name' => $agentName,
@@ -131,8 +131,11 @@ class AgentConsole extends Component
             'last_activity_at' => now(),
         ]);
 
+        $visitorNotificationService = app(\App\Services\AgentReplyVisitorNotificationService::class);
+        $visitorNotification = $visitorNotificationService->notify($conversation, $agentMessage);
+
         $this->replyMessage[$conversationId] = '';
-        session()->flash('success', 'Agent reply sent.');
+        session()->flash('success', $visitorNotificationService->successMessage($visitorNotification));
     }
 
     private function baseQuery()

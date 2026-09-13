@@ -2508,7 +2508,9 @@ PROMPT;
                 $retryPayload = $payload;
                 $retryPayload['max_completion_tokens'] = min($configuredLimit, max(768, $currentLimit * 3));
                 if (str_starts_with(strtolower((string) $model), 'gpt-5')) {
-                    $retryPayload['reasoning_effort'] = 'minimal';
+                    $retryPayload['reasoning_effort'] = str_starts_with(strtolower((string) $model), 'gpt-5.4')
+                        ? 'low'
+                        : 'minimal';
                 }
 
                 Log::warning('OpenAI exhausted completion budget before producing visible content; retrying', [
@@ -2602,7 +2604,7 @@ PROMPT;
         try {
             $model = trim((string) ($options['model'] ?? $this->getQueryUnderstandingModel()));
             if ($model === '') {
-                $model = 'gpt-5-mini';
+                $model = 'gpt-5.4-mini';
             }
 
             $apiKey = null;
@@ -2645,7 +2647,7 @@ You are the query understanding layer for a multi-tenant AI customer support wid
 Return ONLY valid JSON. Do not answer the user.
 
 Analyze the latest user query in light of the recent conversation and produce:
-- intent: one of product_search, order_status, pricing, support, contact, job_query, booking, policy, general_info, follow_up, unknown
+- intent: one of human_handoff, product_search, order_status, pricing, promotion, support, contact, callback_request, job_query, booking, policy, general_info, follow_up, unknown
 - confidence: number from 0 to 1
 - is_follow_up: boolean; true when the latest query depends on an earlier turn for its subject, entity, scope, or meaning
 - rewritten_query: one standalone retrieval/action query that resolves follow-up references and preserves every explicit request, entity, qualifier, and topic from the latest query
@@ -2654,10 +2656,13 @@ Analyze the latest user query in light of the recent conversation and produce:
 - route: object with primary_route, signals, requires_product_resolution, policy_only
 
 Routing rules:
+- Use human_handoff when the user asks to escalate or speak with a human/agent. Set search_targets to ["none"], requires_product_resolution to false, and is_follow_up to false. This takes priority over prior product/order context. Questions about escalation policies and negated handoff requests are not handoff commands.
 - Use recent conversation to resolve elliptical questions such as "what are the criteria?", "how much?", "what about shipping?", "is that all?", and "how do I do that?".
 - A follow-up rewritten_query must name the prior subject explicitly. Do not return a vague phrase that still depends on conversation history.
 - Never collapse a multi-part request into only one topic. For example, a request about selling and shipping must preserve both selling and shipping.
 - Shopify product/order targets are recommended only when the organization has Shopify and the user asks about products, availability, price, variants, add to cart, or orders.
+- Use promotion when the user is asking about discounts, offers, promo codes, or sales. Choose Shopify products only when the promotion request also requires live product/catalog data.
+- Use callback_request when the user explicitly asks the organization to call them. Include actions only when an action should actually be executed.
 - FAQ/website/organization_data are for policy, support, jobs, services, contact, admissions, school/company info, and general knowledge-base questions.
 - Preserve Hinglish/Indian education terms like TGT, PGT, campus names, class names, and city names in rewritten_query.
 - Never invent an entity. If unsure, keep intent unknown and include faq/website as targets.
@@ -2675,7 +2680,9 @@ PROMPT;
             $client = OpenAI::client($apiKey);
             $modelsToTry = array_values(array_unique(array_filter([
                 $model,
+                $model === 'gpt-5.4-mini' ? 'gpt-5.1-mini' : null,
                 $model === 'gpt-5.1-mini' ? 'gpt-5-mini' : null,
+                $model === 'gpt-5.4-mini' ? 'gpt-5-mini' : null,
             ])));
             $result = null;
             $lastModelException = null;
@@ -2687,8 +2694,10 @@ PROMPT;
                         'messages' => $messages,
                     ];
                     $payload = array_merge($payload, $this->buildOpenAiChatOptions($attemptModel, [
-                        'max_completion_tokens' => $options['max_completion_tokens'] ?? 800,
-                        'reasoning_effort' => $options['reasoning_effort'] ?? 'minimal',
+                        'max_completion_tokens' => $options['max_completion_tokens']
+                            ?? (int) config('openai.query_understanding_max_completion_tokens', 800),
+                        'reasoning_effort' => $options['reasoning_effort']
+                            ?? (string) config('openai.query_understanding_reasoning_effort', 'low'),
                         'response_format' => ['type' => 'json_object'],
                     ]));
 
@@ -2762,9 +2771,138 @@ PROMPT;
         }
     }
 
+    /**
+     * Judge the exact, fully post-processed answer that is about to be shown.
+     * The judge may repair an answer only from supplied evidence; otherwise it
+     * rejects it in favour of the caller's deterministic safe fallback.
+     *
+     * @return array{status:string,response:string,reason:string,model:string,validated:bool}
+     */
+    public function validateFinalAnswerAlignmentWithOpenAi(
+        string $question,
+        ?array $intentResult,
+        string $context,
+        string $answer,
+        string $safeFallback,
+        ?\App\Models\Organization $organization = null,
+        ?string $sessionId = null
+    ): array {
+        $question = trim($question);
+        $answer = trim($answer);
+        $safeFallback = trim($safeFallback);
+        $settings = is_array($organization?->settings ?? null) ? $organization->settings : [];
+
+        if (array_key_exists('ai_final_answer_validation_enabled', $settings)
+            && !(bool) $settings['ai_final_answer_validation_enabled']) {
+            return [
+                'status' => 'skipped',
+                'response' => $answer,
+                'reason' => 'Final answer validation is disabled for this organization.',
+                'model' => '',
+                'validated' => false,
+            ];
+        }
+
+        if ($question === '' || $answer === '') {
+            return [
+                'status' => 'reject',
+                'response' => $safeFallback,
+                'reason' => 'Question or answer was empty.',
+                'model' => '',
+                'validated' => true,
+            ];
+        }
+
+        $model = $this->getOpenAiModelForOrganization($organization?->id);
+        $systemPrompt = <<<'PROMPT'
+You are the final answer quality gate for a customer-support assistant.
+Return ONLY valid JSON with keys: status, corrected_response, reason.
+
+status must be one of:
+- pass: the proposed answer directly addresses the user's actual request and does not conflict with the classified intent.
+- repair: the answer is off-topic, answers a different task, or mixes in unrelated material, but the supplied verified context contains enough information to produce a relevant answer.
+- reject: the answer is off-topic or unsupported and the verified context does not contain enough information to answer.
+
+Rules:
+- Compare meaning, not shared words. A request to pay an invoice is not a product search, even if a store catalog contains prices.
+- The answer must address the requested task, entity, and qualifiers. Listing nearby products, generic contact details, or unrelated FAQs is not relevant.
+- Never approve an answer merely because it repeats words from the question.
+- For repair, write a concise customer-facing corrected_response using ONLY VERIFIED_CONTEXT. Do not invent facts, links, contacts, steps, policies, prices, or availability.
+- For pass, corrected_response must be an empty string.
+- For reject, corrected_response must be an empty string; the application will use its safe fallback.
+- reason must be a short audit label or sentence, not chain-of-thought.
+PROMPT;
+
+        $payload = [
+            'user_question' => mb_substr($question, 0, 3000),
+            'classified_intent' => $intentResult['intent'] ?? null,
+            'intent_confidence' => $intentResult['confidence'] ?? null,
+            'search_targets' => $intentResult['search_targets'] ?? [],
+            'verified_context' => mb_substr(trim($context), 0, 12000),
+            'proposed_final_answer' => mb_substr($answer, 0, 6000),
+        ];
+
+        try {
+            $result = $this->openAiChat(
+                [
+                    ['role' => 'system', 'content' => $systemPrompt],
+                    ['role' => 'user', 'content' => json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)],
+                ],
+                $model,
+                null,
+                $organization?->id,
+                $sessionId,
+                [
+                    'max_completion_tokens' => 700,
+                    'reasoning_effort' => 'low',
+                    'response_format' => ['type' => 'json_object'],
+                ]
+            );
+
+            $decoded = $this->decodeJsonObjectResponse((string) data_get($result, 'message.content', ''));
+            $status = strtolower(trim((string) ($decoded['status'] ?? '')));
+            $reason = trim((string) ($decoded['reason'] ?? ''));
+            if (!in_array($status, ['pass', 'repair', 'reject'], true)) {
+                throw new \RuntimeException('Final answer validator returned an invalid status.');
+            }
+
+            $corrected = trim((string) ($decoded['corrected_response'] ?? ''));
+            if ($status === 'repair' && $corrected === '') {
+                $status = 'reject';
+                $reason = $reason !== '' ? $reason : 'Repair was requested without a corrected response.';
+            }
+
+            return [
+                'status' => $status,
+                'response' => $status === 'pass' ? $answer : ($status === 'repair' ? $corrected : $safeFallback),
+                'reason' => $reason,
+                'model' => $model,
+                'validated' => true,
+            ];
+        } catch (\Throwable $e) {
+            Log::warning('Final answer alignment validation unavailable; preserving proposed answer', [
+                'organization_id' => $organization?->id,
+                'model' => $model,
+                'error' => $e->getMessage(),
+            ]);
+
+            return [
+                'status' => 'validator_unavailable',
+                'response' => $answer,
+                'reason' => $e->getMessage(),
+                'model' => $model,
+                'validated' => false,
+            ];
+        }
+    }
+
     private function normalizeQueryUnderstandingResult(array $decoded, string $fallbackQuery, bool $hasShopify): array
     {
-        $allowedIntents = ['product_search', 'order_status', 'pricing', 'support', 'contact', 'job_query', 'booking', 'policy', 'general_info', 'follow_up', 'unknown'];
+        $routing = app(\App\Services\Widget\WidgetQueryRouting::class);
+        if ($routing->requestsHuman($fallbackQuery)) {
+            return $routing->handoffAnalysis($fallbackQuery);
+        }
+        $allowedIntents = ['human_handoff', 'product_search', 'order_status', 'pricing', 'promotion', 'support', 'contact', 'callback_request', 'job_query', 'booking', 'policy', 'general_info', 'follow_up', 'unknown'];
         $intent = strtolower(trim((string) ($decoded['intent'] ?? 'unknown')));
         if (!in_array($intent, $allowedIntents, true)) {
             $intent = 'unknown';
@@ -2788,6 +2926,20 @@ PROMPT;
         }
         if (empty($targets)) {
             $targets = $intent === 'unknown' ? ['faq', 'website'] : ['organization_data', 'faq', 'website'];
+        }
+
+        if ($intent === 'human_handoff') {
+            return array_replace($routing->handoffAnalysis($fallbackQuery), [
+                'confidence' => max(0.0, min(1.0, (float) ($decoded['confidence'] ?? 0.0))),
+                'method' => 'openai_query_understanding',
+            ]);
+        }
+        $targets = array_values(array_filter($targets, static fn ($target) =>
+            !str_starts_with($target, 'shopify_')
+            || $routing->allowsShopifyTarget(['intent' => $intent, 'search_targets' => $targets], $target)
+        ));
+        if ($targets === []) {
+            $targets = ['faq', 'website'];
         }
 
         $entities = is_array($decoded['entities'] ?? null) ? $decoded['entities'] : [];
@@ -2826,13 +2978,20 @@ PROMPT;
         $reasoningEffort = $options['reasoning_effort'] ?? null;
         if ($reasoningEffort === null && $this->isReasoningModel($model)) {
             $reasoningEffort = str_starts_with($normalizedModel, 'gpt-5.1') ? 'none' : 'low';
+            if (str_starts_with($normalizedModel, 'gpt-5.4')) {
+                $reasoningEffort = 'none';
+            }
         }
 
         if ($reasoningEffort !== null && $this->isReasoningModel($model)) {
             $reasoningEffort = strtolower(trim((string) $reasoningEffort));
-            $supported = str_starts_with($normalizedModel, 'gpt-5.1')
-                ? ['none', 'low', 'medium', 'high']
-                : ['minimal', 'low', 'medium', 'high'];
+            if (str_starts_with($normalizedModel, 'gpt-5.4')) {
+                $supported = ['none', 'low', 'medium', 'high', 'xhigh'];
+            } elseif (str_starts_with($normalizedModel, 'gpt-5.1')) {
+                $supported = ['none', 'low', 'medium', 'high'];
+            } else {
+                $supported = ['minimal', 'low', 'medium', 'high'];
+            }
 
             if (in_array($reasoningEffort, $supported, true)) {
                 $payload['reasoning_effort'] = $reasoningEffort;

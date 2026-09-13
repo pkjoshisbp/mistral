@@ -7,7 +7,6 @@ use Livewire\WithPagination;
 use App\Models\ChatConversation;
 use App\Models\ChatMessage;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Carbon;
 
 class AgentConsole extends Component
 {
@@ -17,12 +16,12 @@ class AgentConsole extends Component
     public $activeTab = 'escalated';
     public $showDetails = [];
     public $replyMessage = [];
-    public ?string $lastAlertAt = null;
-    public int $lastAlertConversationId = 0;
+    public $conversation = null;
 
     protected $queryString = [
         'search' => ['except' => ''],
         'activeTab' => ['except' => 'escalated'],
+        'conversation' => ['except' => null],
     ];
 
     public function updatingSearch() { $this->resetPage(); }
@@ -30,40 +29,24 @@ class AgentConsole extends Component
 
     public function mount()
     {
-        $this->lastAlertAt = now()->toIso8601String();
-    }
-
-    public function checkForNewChats()
-    {
         $org = Auth::user()->primaryOrganization();
-        if (!$org) {
+        if (! $org || ! $this->conversation) {
             return;
         }
 
-        $lastAt = $this->lastAlertAt ? Carbon::parse($this->lastAlertAt) : now();
-
-        $latest = ChatConversation::where('organization_id', $org->id)
-            ->where('agent_status', 'escalation_requested')
-            ->whereNotNull('last_activity_at')
-            ->where('last_activity_at', '>', $lastAt)
-            ->orderByDesc('last_activity_at')
-            ->first();
-
-        if (!$latest) {
+        $selected = ChatConversation::where('organization_id', $org->id)
+            ->find((int) $this->conversation);
+        if (! $selected) {
             return;
         }
 
-        $this->lastAlertAt = $latest->last_activity_at?->toIso8601String();
-        $this->lastAlertConversationId = (int) $latest->id;
-
-        $this->dispatch('livechat-notify', [
-            'conversation_id' => $latest->id,
-            'session_id' => $latest->conversation_id,
-            'visitor_name' => $latest->visitor_name ?? 'Anonymous',
-            'visitor_email' => $latest->visitor_email ?? null,
-            'last_activity_at' => $latest->last_activity_at?->toIso8601String(),
-            'link' => url('/customer/live-chats') . '?activeTab=escalated',
-        ]);
+        $this->activeTab = match ($selected->agent_status) {
+            'escalation_requested' => 'escalated',
+            'agent_active' => 'active',
+            'closed' => 'closed',
+            default => 'ai',
+        };
+        $this->showDetails[$selected->id] = true;
     }
 
     public function toggleDetails($id)
@@ -186,7 +169,7 @@ class AgentConsole extends Component
         $agent = Auth::user();
         $agentName = $agent?->name ?: 'Support Agent';
 
-        ChatMessage::create([
+        $agentMessage = ChatMessage::create([
             'conversation_id' => $conversation->id,
             'sender_type' => 'agent',
             'sender_name' => $agentName,
@@ -205,8 +188,11 @@ class AgentConsole extends Component
             'last_activity_at' => now(),
         ]);
 
+        $visitorNotificationService = app(\App\Services\AgentReplyVisitorNotificationService::class);
+        $visitorNotification = $visitorNotificationService->notify($conversation, $agentMessage);
+
         $this->replyMessage[$conversationId] = '';
-        session()->flash('success', 'Agent reply sent.');
+        session()->flash('success', $visitorNotificationService->successMessage($visitorNotification));
     }
 
     private function baseQuery(int $orgId)

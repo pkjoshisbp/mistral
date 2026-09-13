@@ -35,6 +35,29 @@ class WidgetControllerContextReuseTest extends TestCase
         ]));
     }
 
+    public function test_authoritative_department_phone_is_not_replaced_by_general_contact_phone(): void
+    {
+        $controller = $this->controller();
+        $faqPhone = '9692312340';
+
+        $preserved = $this->invokePrivate($controller, 'enforceOfficialContacts', [
+            "Send your resume to HR or call {$faqPhone}.",
+            'info@vedic.ac.in',
+            '+918117812340',
+            'https://vedic.ac.in',
+            [$faqPhone],
+        ]);
+        $sanitized = $this->invokePrivate($controller, 'enforceOfficialContacts', [
+            "Call {$faqPhone}.",
+            'info@vedic.ac.in',
+            '+918117812340',
+            'https://vedic.ac.in',
+        ]);
+
+        $this->assertStringContainsString($faqPhone, $preserved);
+        $this->assertStringContainsString('+918117812340', $sanitized);
+    }
+
     public function test_fresh_topic_blocks_previous_answer_reuse(): void
     {
         $controller = $this->controller();
@@ -203,6 +226,21 @@ class WidgetControllerContextReuseTest extends TestCase
         ]));
     }
 
+    public function test_joined_thankyou_is_treated_as_a_closing_acknowledgement(): void
+    {
+        $controller = $this->controller();
+
+        $this->assertTrue($this->invokePrivate($controller, 'isMinimalAcknowledgementMessage', [
+            'thankyou',
+        ]));
+        $this->assertTrue($this->invokePrivate($controller, 'isConversationEndingPhrase', [
+            'thankyou',
+        ]));
+        $this->assertTrue($this->invokePrivate($controller, 'isSimpleConversationalMessage', [
+            'thankyou',
+        ]));
+    }
+
     public function test_query_understanding_rewrite_cannot_drop_an_explicit_topic(): void
     {
         $controller = $this->controller();
@@ -363,6 +401,15 @@ class WidgetControllerContextReuseTest extends TestCase
             false,
             false,
         ]));
+        $this->assertTrue($this->invokePrivate($controller, 'shouldUseDirectFaqResponse', [
+            'Carrier',
+            [
+                'match_source' => 'organization_behavior:vedic-international-school:careers',
+                'response' => 'Verified Vedic careers FAQ answer.',
+            ],
+            false,
+            false,
+        ]));
         $this->assertFalse($this->invokePrivate($controller, 'shouldUseDirectFaqResponse', [
             'I signed in but there is no option to upload my images',
             [
@@ -491,6 +538,273 @@ class WidgetControllerContextReuseTest extends TestCase
 
         $this->assertSame(1800, $options['max_completion_tokens']);
         $this->assertSame('low', $options['reasoning_effort']);
+    }
+
+    public function test_internal_decision_language_is_stripped_from_user_response(): void
+    {
+        $response = "If you want help choosing between the Free, Basic, or a credits package based on expected traffic, we don't need more info to list options; otherwise contact us at Email: support@ai-chat.support.";
+
+        $clean = $this->invokePrivate($this->controller(), 'stripUserFacingInternalDecisionLanguage', [
+            $response,
+        ]);
+
+        $this->assertStringContainsString('If you want help choosing between the Free, Basic, or a credits package based on expected traffic.', $clean);
+        $this->assertStringContainsString('contact us at Email: support@ai-chat.support', $clean);
+        $this->assertStringNotContainsString("don't need more info", strtolower($clean));
+        $this->assertStringNotContainsString('list options', strtolower($clean));
+    }
+
+    public function test_internal_context_and_routing_sentences_are_stripped_from_user_response(): void
+    {
+        $response = 'CURRENT CONTEXT confirms pricing is available. Our plans are Free and Basic. Routing says policy_only is false.';
+
+        $clean = $this->invokePrivate($this->controller(), 'stripUserFacingInternalDecisionLanguage', [
+            $response,
+        ]);
+
+        $this->assertSame('Our plans are Free and Basic.', $clean);
+    }
+
+    public function test_resolved_subject_planning_label_is_stripped_without_losing_answer(): void
+    {
+        $response = "**Resolved subject:** Vedic International School — Class 2\n**Admissions status:** Yes, admissions are currently open.\n**How to apply:** Apply through the admissions page.";
+
+        $clean = $this->invokePrivate($this->controller(), 'normalizeAiResponse', [
+            $response,
+        ]);
+
+        $this->assertSame(
+            "**Admissions status:** Yes, admissions are currently open.\n**How to apply:** Apply through the admissions page.",
+            $clean
+        );
+        $this->assertStringNotContainsString('resolved subject', strtolower($clean));
+    }
+
+    public function test_resolved_subject_label_is_detected_as_visible_reasoning(): void
+    {
+        $this->assertTrue($this->invokePrivate($this->controller(), 'looksLikeVisibleReasoningLeak', [
+            '**Resolved subject:** Vedic International School — Class 2',
+        ]));
+    }
+
+    public function test_stored_ai_message_is_sanitized_but_visitor_message_is_unchanged(): void
+    {
+        $message = "**Resolved subject:** Vedic International School — Class 2\nAdmissions are currently open.";
+        $controller = $this->controller();
+
+        $this->assertSame(
+            'Admissions are currently open.',
+            $this->invokePrivate($controller, 'normalizeStoredWidgetMessage', [$message, 'ai'])
+        );
+        $this->assertSame(
+            $message,
+            $this->invokePrivate($controller, 'normalizeStoredWidgetMessage', [$message, 'user'])
+        );
+    }
+
+    public function test_shopify_json_envelope_can_be_unwrapped_without_another_model_call(): void
+    {
+        $raw = json_encode([
+            'response' => 'The slide is 75 x 25 mm and 1-1.2 mm thick.',
+            'entity' => 'product',
+            'resolved_anchor' => 'MCS31F',
+            'anchor_facets' => ['size'],
+            'topics_covered' => ['product size'],
+            'follow_up' => null,
+        ], JSON_UNESCAPED_SLASHES);
+
+        $envelope = $this->invokePrivate($this->controller(), 'extractOneCallEnvelope', [$raw]);
+
+        $this->assertSame('The slide is 75 x 25 mm and 1-1.2 mm thick.', $envelope['response']);
+        $this->assertSame('MCS31F', $envelope['structured_state']['resolved_anchor']);
+    }
+
+    public function test_query_understanding_targets_gate_shopify_lookup(): void
+    {
+        $controller = $this->controller();
+
+        $this->assertFalse($this->invokePrivate($controller, 'queryUnderstandingAllowsShopifyLookup', [[
+            'intent' => 'support',
+            'search_targets' => ['actions', 'website', 'organization_data', 'faq'],
+        ]]));
+        $this->assertTrue($this->invokePrivate($controller, 'queryUnderstandingAllowsShopifyLookup', [[
+            'intent' => 'product_search',
+            'search_targets' => ['shopify_products'],
+        ]]));
+        $this->assertFalse($this->invokePrivate($controller, 'queryUnderstandingAllowsShopifyLookup', [null]));
+
+        $this->assertFalse($this->invokePrivate($controller, 'queryUnderstandingAllowsKnowledgeRetrieval', [[
+            'intent' => 'callback_request',
+            'search_targets' => ['actions'],
+        ]]));
+        $this->assertTrue($this->invokePrivate($controller, 'queryUnderstandingAllowsKnowledgeRetrieval', [[
+            'intent' => 'job_query',
+            'search_targets' => ['organization_data', 'website', 'faq'],
+        ]]));
+    }
+
+    public function test_authoritative_query_understanding_overrides_regex_shortcuts(): void
+    {
+        $controller = $this->controller();
+        $supportAnalysis = ['intent' => 'support', 'confidence' => 0.9];
+
+        $this->assertTrue($this->invokePrivate($controller, 'hasAuthoritativeQueryUnderstanding', [$supportAnalysis]));
+        $this->assertFalse($this->invokePrivate($controller, 'queryUnderstandingIntentMatches', [
+            $supportAnalysis,
+            ['contact'],
+            true,
+        ]));
+        $this->assertTrue($this->invokePrivate($controller, 'queryUnderstandingIntentMatches', [
+            ['intent' => 'unknown', 'confidence' => 0.2],
+            ['contact'],
+            true,
+        ]));
+    }
+
+    public function test_explicit_sku_no_match_response_does_not_list_unrelated_products(): void
+    {
+        $organization = new Organization(['settings' => []]);
+        $response = $this->invokePrivate($this->controller(), 'buildShopifySpecificNoMatchResponse', [
+            'SKU: MISSING1',
+            [
+                'query_type' => 'products',
+                'specific_match' => false,
+                'data' => [[
+                    'title' => 'Unrelated Forceps',
+                    'price' => '11.67',
+                    'currency' => 'USD',
+                ]],
+            ],
+            $organization,
+        ]);
+
+        $this->assertStringContainsString("couldn't find", $response);
+        $this->assertStringNotContainsString('Unrelated Forceps', $response);
+        $this->assertStringNotContainsString('closest catalog items', strtolower($response));
+    }
+
+    public function test_exact_sku_response_uses_verified_product_specs_without_model_inference(): void
+    {
+        $organization = new Organization([
+            'contact_email' => 'support@example.com',
+            'website' => 'https://example.com',
+            'settings' => [],
+        ]);
+        $response = $this->invokePrivate($this->controller(), 'buildStructuredShopifyExactSkuResponse', [
+            'item SKU: MCS31F, what size? can we have a sample?',
+            [
+                'query_type' => 'products',
+                'specific_match' => true,
+                'data' => [[
+                    'title' => 'Plain Frosted Slides',
+                    'description' => 'Pre-cleaned. 75X25mm (3"X1"). 1-1.2mm Thick. 72 pcs.',
+                    'price' => '7.77',
+                    'currency' => 'USD',
+                    'available' => true,
+                    'inventory' => 1100,
+                    'url' => 'https://example.com/products/plain-frosted-slides',
+                    'skus' => ['MCS31F'],
+                    'variants' => [['title' => 'Default Title']],
+                ]],
+            ],
+            $organization,
+        ]);
+
+        $this->assertStringContainsString('**SKU:** MCS31F', $response);
+        $this->assertStringContainsString('75X25mm', $response);
+        $this->assertStringContainsString('1-1.2mm Thick', $response);
+        $this->assertStringContainsString('72 pcs', $response);
+        $this->assertStringContainsString('In stock (1,100 available)', $response);
+        $this->assertStringContainsString('Sample availability, cost, and lead time are not listed', $response);
+        $this->assertStringNotContainsString("don't have SKU", $response);
+    }
+
+    public function test_xml_prefixed_faq_content_is_preserved_for_model_context(): void
+    {
+        $text = $this->invokePrivate($this->controller(), 'htmlToPlainWithLinks', [
+            '<?xml encoding="UTF-8"><p>We create professional residential floor plans.</p>',
+        ]);
+
+        $this->assertSame('We create professional residential floor plans.', $text);
+    }
+
+    public function test_alignment_context_includes_trusted_organization_profile(): void
+    {
+        $organization = new Organization([
+            'name' => 'Example Plans',
+            'description' => 'We create residential plans.',
+            'website' => 'https://example.test',
+            'contact_email' => 'hello@example.test',
+        ]);
+
+        $context = $this->invokePrivate($this->controller(), 'buildFinalAnswerVerifiedContext', [
+            $organization,
+            'Content: Verified service detail.',
+        ]);
+
+        $this->assertStringContainsString('Description: We create residential plans.', $context);
+        $this->assertStringContainsString('Official email: hello@example.test', $context);
+        $this->assertStringContainsString('Content: Verified service detail.', $context);
+    }
+
+    public function test_simple_greeting_is_deterministic(): void
+    {
+        $organization = new Organization(['name' => 'Example Plans']);
+
+        $this->assertSame(
+            'Hello! Welcome to Example Plans. How can we help you today?',
+            $this->invokePrivate($this->controller(), 'buildSimpleGreetingResponse', [$organization])
+        );
+    }
+
+    public function test_elongated_greeting_spellings_are_recognized(): void
+    {
+        $controller = $this->controller();
+
+        foreach (['Hii', 'hiii!', 'Helloo', 'Heyyy'] as $greeting) {
+            $this->assertTrue(
+                $this->invokePrivate($controller, 'isGreetingOnlyMessage', [$greeting]),
+                "Expected [{$greeting}] to be recognized as a greeting."
+            );
+            $this->assertTrue(
+                $this->invokePrivate($controller, 'isSimpleConversationalMessage', [$greeting]),
+                "Expected [{$greeting}] to be recognized as a conversational message."
+            );
+        }
+
+        $this->assertFalse($this->invokePrivate($controller, 'isGreetingOnlyMessage', ['history']));
+    }
+
+    public function test_widget_testing_prefix_does_not_distort_retrieval_intent(): void
+    {
+        $controller = $this->controller();
+
+        $this->assertSame(
+            'floorplan?',
+            $this->invokePrivate($controller, 'stripWidgetTestingPrefix', ['testing : floorplan?'])
+        );
+        $this->assertSame(
+            'your services',
+            $this->invokePrivate($controller, 'stripWidgetTestingPrefix', ['test - your services'])
+        );
+    }
+
+    public function test_explicit_service_declines_are_handled_before_ai_routing(): void
+    {
+        $controller = $this->controller();
+
+        $this->assertTrue($this->invokePrivate($controller, 'isExplicitServiceDecline', ['No thanks']));
+        $this->assertTrue($this->invokePrivate($controller, 'isExplicitServiceDecline', ["I don't want any services"]));
+        $this->assertTrue($this->invokePrivate($controller, 'isExplicitServiceDecline', ['I am not interested in your services']));
+        $this->assertFalse($this->invokePrivate($controller, 'isExplicitServiceDecline', ['I need your services']));
+        $this->assertSame(
+            'No problem. Take care!',
+            $this->invokePrivate($controller, 'buildServiceDeclineResponse', ['No thanks'])
+        );
+        $this->assertSame(
+            "Understood. We won't continue with service information. Take care!",
+            $this->invokePrivate($controller, 'buildServiceDeclineResponse', ["I don't want any services"])
+        );
     }
 
     private function controller(): WidgetController
