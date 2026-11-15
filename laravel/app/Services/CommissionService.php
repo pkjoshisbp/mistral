@@ -107,7 +107,7 @@ class CommissionService
             }
 
             // Check if we've reached 3-year limit
-            $monthsSinceFirst = $originalCommission->commission_start_date->diffInMonths(now());
+            $monthsSinceFirst = (int) $originalCommission->commission_start_date->diffInMonths(now(), true);
             if ($monthsSinceFirst >= 36) { // 3 years = 36 months
                 continue;
             }

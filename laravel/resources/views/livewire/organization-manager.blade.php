@@ -47,6 +47,9 @@
                         </div>
 
                         <div class="form-group">
+                            <label for="description_type">Organization Type</label>
+                            <input type="text" wire:model="organization_type" class="form-control mb-2" id="description_type" placeholder="e.g. School, Diagnostic Laboratory, Shopify E-commerce Store">
+                            @error('organization_type') <span class="text-danger">{{ $message }}</span> @enderror
                             <label for="description">Description</label>
                             <textarea wire:model="description" class="form-control" id="description" rows="3" placeholder="Brief description of the organization"></textarea>
                             @error('description') <span class="text-danger">{{ $message }}</span> @enderror
@@ -156,6 +159,9 @@
                         </div>
 
                         <div class="form-group">
+                            <label for="edit_description_type">Organization Type</label>
+                            <input type="text" wire:model="organization_type" class="form-control mb-2" id="edit_description_type" placeholder="e.g. School, Diagnostic Laboratory, Shopify E-commerce Store">
+                            @error('organization_type') <span class="text-danger">{{ $message }}</span> @enderror
                             <label for="edit_description">Description</label>
                             <textarea wire:model="description" class="form-control" id="edit_description" rows="3"></textarea>
                             @error('description') <span class="text-danger">{{ $message }}</span> @enderror

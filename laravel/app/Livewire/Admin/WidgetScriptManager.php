@@ -19,7 +19,7 @@ class WidgetScriptManager extends Component
         'showOnPages' => 'all',
         'excludePages' => '',
         'analytics' => true,
-        'collectEmail' => false,
+        'collectEmail' => false, // false = optional/skippable; true = mandatory contact before chat
         'offline_message' => 'We\'ll get back to you soon!',
         'welcome_delay' => 3000,
         'auto_open' => false,
@@ -33,13 +33,34 @@ class WidgetScriptManager extends Component
     public function mount()
     {
         if ($this->selectedOrganization) {
+            $this->loadOrganizationSettings();
             $this->generateScript();
         }
     }
 
     public function updatedSelectedOrganization()
     {
+        $this->loadOrganizationSettings();
         $this->generateScript();
+    }
+
+    private function loadOrganizationSettings(): void
+    {
+        if (!$this->selectedOrganization) {
+            return;
+        }
+
+        $organization = Organization::find($this->selectedOrganization);
+        if (!$organization) {
+            return;
+        }
+
+        $settings = is_array($organization->settings ?? null) ? $organization->settings : [];
+        $this->widgetSettings['position'] = $settings['widget_position'] ?? 'bottom-right';
+        $this->widgetSettings['theme'] = $settings['widget_theme'] ?? 'default';
+        $this->widgetSettings['primaryColor'] = $settings['primary_color'] ?? '#007bff';
+        $this->widgetSettings['greeting'] = $settings['welcome_message'] ?? 'Hello! How can I help you today?';
+        $this->widgetSettings['collectEmail'] = (bool) ($settings['require_contact_for_guests'] ?? false);
     }
 
     public function generateScript()
@@ -84,6 +105,24 @@ JS;
 
     public function updateSettings()
     {
+        if (!$this->selectedOrganization) {
+            return;
+        }
+
+        $organization = Organization::find($this->selectedOrganization);
+        if (!$organization) {
+            return;
+        }
+
+        $settings = is_array($organization->settings ?? null) ? $organization->settings : [];
+        $settings['widget_position'] = $this->widgetSettings['position'] ?? 'bottom-right';
+        $settings['widget_theme'] = $this->widgetSettings['theme'] ?? 'default';
+        $settings['primary_color'] = $this->widgetSettings['primaryColor'] ?? '#007bff';
+        $settings['welcome_message'] = $this->widgetSettings['greeting'] ?? 'Hello! How can I help you today?';
+        $settings['require_contact_for_guests'] = (bool) ($this->widgetSettings['collectEmail'] ?? false);
+        $organization->settings = $settings;
+        $organization->save();
+
         $this->generateScript();
         session()->flash('success', 'Widget settings updated successfully!');
     }

@@ -17,6 +17,7 @@ class OrganizationFaq extends Model
         'answer', 
         'answer_markdown',
         'follow_up',
+        'response_guidance',
         'category',
         'keywords',
         'sort_order',

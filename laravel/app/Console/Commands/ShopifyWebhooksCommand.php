@@ -42,7 +42,12 @@ class ShopifyWebhooksCommand extends Command
             return self::FAILURE;
         }
 
-        $token = $integration->access_token;
+        try {
+            $token = app(\App\Services\ShopifyOfflineTokenService::class)->accessToken($integration);
+        } catch (\Throwable $e) {
+            $this->error('Shopify authorization unavailable for this store.');
+            return self::FAILURE;
+        }
         $baseUrl = "https://{$shop}/admin/api/2025-01";
 
         if ($action === 'list') {

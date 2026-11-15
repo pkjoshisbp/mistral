@@ -51,6 +51,31 @@ class WidgetJobIntentRetrievalTest extends TestCase
         parent::tearDown();
     }
 
+    public function test_misspelled_vacancy_query_uses_only_the_current_organizations_faq(): void
+    {
+        $school = Organization::create(['name' => 'School A', 'slug' => 'school-a', 'settings' => []]);
+        $other = Organization::create(['name' => 'School B', 'slug' => 'school-b', 'settings' => []]);
+        OrganizationFaq::create([
+            'organization_id' => $school->id, 'question' => 'How can teachers apply for jobs?',
+            'answer' => 'Apply through https://school-a.example/career',
+            'category' => 'Careers', 'keywords' => 'jobs, teacher, vacancies, vacancy, careers', 'is_active' => true,
+        ]);
+        OrganizationFaq::create([
+            'organization_id' => $other->id, 'question' => 'How can teachers apply for jobs?',
+            'answer' => 'Apply through https://school-b.example/career',
+            'category' => 'Careers', 'keywords' => 'jobs, teacher, vacancies, vacancy, careers', 'is_active' => true,
+        ]);
+        $controller = new WidgetController(
+            Mockery::mock(AiAgentService::class), Mockery::mock(FaqFollowUpService::class),
+            Mockery::mock(FollowUpStateService::class), new OrganizationWidgetBehaviorRegistry(new IndianArtZoneWidgetBehavior())
+        );
+        $method = new ReflectionMethod($controller, 'getKeywordFaqMatchResponse');
+        $match = $method->invoke($controller, $school, 'I want to know teachers vaccancy for next session', null);
+        $this->assertNotNull($match);
+        $this->assertStringContainsString('school-a.example/career', $match['response']);
+        $this->assertStringNotContainsString('school-b.example', $match['response']);
+    }
+
     public function test_gpt_job_intent_selects_verified_careers_faq_for_indirect_application_message(): void
     {
         $organization = Organization::create([

@@ -710,6 +710,7 @@ Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(fun
     Route::get('/video-generation', \App\Livewire\Admin\VideoGenerationManager::class)->name('video-generation');
     Route::get('/live-chats', \App\Livewire\Admin\AgentConsole::class)->name('live-chats');
     Route::get('/chat-history', \App\Livewire\Admin\ChatHistoryManager::class)->name('chat-history');
+    Route::get('/ai-quality', \App\Livewire\Admin\AiQualityDashboard::class)->name('ai-quality');
     Route::get('/chat-history/{id}/export', function ($id) {
         $conversation = \App\Models\ChatConversation::with('messages')->find($id);
         if (!$conversation) {

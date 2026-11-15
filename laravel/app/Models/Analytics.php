@@ -9,6 +9,21 @@ class Analytics extends Model
 {
     use HasFactory;
 
+    protected static function booted(): void
+    {
+        static::created(function (self $record): void {
+            // Analytics ingestion must continue even if the realtime service is offline.
+            try {
+                \App\Events\AnalyticsChanged::dispatch((int) $record->organization_id);
+            } catch (\Throwable $exception) {
+                \Illuminate\Support\Facades\Log::warning('Analytics broadcast failed', [
+                    'organization_id' => $record->organization_id,
+                    'error' => $exception->getMessage(),
+                ]);
+            }
+        });
+    }
+
     protected $fillable = [
         'organization_id',
         'visitor_id',

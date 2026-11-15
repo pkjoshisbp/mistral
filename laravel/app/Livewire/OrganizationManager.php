@@ -20,6 +20,7 @@ class OrganizationManager extends Component
     public $name = '';
     public $slug = '';
     public $description = '';
+    public $organization_type = '';
     public $website_url = '';
     // New unified contact fields used across the app
     public $website = '';
@@ -34,6 +35,7 @@ class OrganizationManager extends Component
         'name' => 'required|min:3',
         'slug' => 'required|unique:organizations,slug',
         'description' => 'nullable',
+        'organization_type' => 'nullable|string|max:120',
         'website_url' => 'nullable|url',
         // Prefer unified website field; keep website_url for backward UI binding
         'website' => 'nullable|url',
@@ -89,6 +91,7 @@ class OrganizationManager extends Component
             'api_key' => \Str::random(32),
             'settings' => [
                 'sync_enabled' => true,
+                'organization_type' => trim((string) $this->organization_type),
                 'supplementary_instruction' => trim((string) $this->supplementary_instruction),
                 'widget_rule_policy' => [
                     'skip_intent_on_affirmative_follow_up' => (bool) $this->widget_skip_intent_on_affirmative_follow_up,
@@ -107,7 +110,7 @@ class OrganizationManager extends Component
             \Log::error('Failed to create Qdrant collection: ' . $e->getMessage());
         }
 
-    $this->reset(['name', 'slug', 'description', 'website_url', 'website', 'contact_email', 'contact_phone', 'supplementary_instruction', 'widget_skip_intent_on_affirmative_follow_up', 'widget_skip_exact_match_on_affirmative_follow_up', 'widget_affirmative_follow_up_max_tokens']);
+    $this->reset(['name', 'slug', 'description', 'organization_type', 'website_url', 'website', 'contact_email', 'contact_phone', 'supplementary_instruction', 'widget_skip_intent_on_affirmative_follow_up', 'widget_skip_exact_match_on_affirmative_follow_up', 'widget_affirmative_follow_up_max_tokens']);
         $this->widget_skip_intent_on_affirmative_follow_up = true;
         $this->widget_skip_exact_match_on_affirmative_follow_up = true;
         $this->widget_affirmative_follow_up_max_tokens = 140;
@@ -126,6 +129,7 @@ class OrganizationManager extends Component
         $this->name = $org->name;
         $this->slug = $org->slug;
         $this->description = $org->description;
+        $this->organization_type = (string) data_get($org->settings, 'organization_type', '');
         // Backward compatibility: load both
         $this->website_url = $org->website_url ?? '';
         $this->website = $org->website ?? ($org->website_url ?? '');
@@ -144,6 +148,7 @@ class OrganizationManager extends Component
             'name' => 'required|min:3',
             'slug' => 'required|unique:organizations,slug,' . $this->editingOrgId,
             'description' => 'nullable',
+        'organization_type' => 'nullable|string|max:120',
             'website_url' => 'nullable|url',
             'website' => 'nullable|url',
             'contact_email' => 'nullable|email',
@@ -157,6 +162,7 @@ class OrganizationManager extends Component
         $org = Organization::find($this->editingOrgId);
         $oldSlug = $org->slug;
         $settings = is_array($org->settings) ? $org->settings : [];
+        $settings['organization_type'] = trim((string) $this->organization_type);
         $settings['supplementary_instruction'] = trim((string) $this->supplementary_instruction);
         $settings['widget_rule_policy'] = [
             'skip_intent_on_affirmative_follow_up' => (bool) $this->widget_skip_intent_on_affirmative_follow_up,
@@ -195,7 +201,7 @@ class OrganizationManager extends Component
             }
         }
 
-    $this->reset(['name', 'slug', 'description', 'website_url', 'website', 'contact_email', 'contact_phone', 'supplementary_instruction', 'widget_skip_intent_on_affirmative_follow_up', 'widget_skip_exact_match_on_affirmative_follow_up', 'widget_affirmative_follow_up_max_tokens', 'editingOrgId']);
+    $this->reset(['name', 'slug', 'description', 'organization_type', 'website_url', 'website', 'contact_email', 'contact_phone', 'supplementary_instruction', 'widget_skip_intent_on_affirmative_follow_up', 'widget_skip_exact_match_on_affirmative_follow_up', 'widget_affirmative_follow_up_max_tokens', 'editingOrgId']);
         $this->widget_skip_intent_on_affirmative_follow_up = true;
         $this->widget_skip_exact_match_on_affirmative_follow_up = true;
         $this->widget_affirmative_follow_up_max_tokens = 140;
@@ -215,7 +221,7 @@ class OrganizationManager extends Component
         $this->showCreateForm = !$this->showCreateForm;
         $this->showEditForm = false;
         if (!$this->showCreateForm) {
-            $this->reset(['name', 'slug', 'description', 'website_url', 'website', 'contact_email', 'contact_phone', 'supplementary_instruction', 'widget_skip_intent_on_affirmative_follow_up', 'widget_skip_exact_match_on_affirmative_follow_up', 'widget_affirmative_follow_up_max_tokens']);
+            $this->reset(['name', 'slug', 'description', 'organization_type', 'website_url', 'website', 'contact_email', 'contact_phone', 'supplementary_instruction', 'widget_skip_intent_on_affirmative_follow_up', 'widget_skip_exact_match_on_affirmative_follow_up', 'widget_affirmative_follow_up_max_tokens']);
             $this->widget_skip_intent_on_affirmative_follow_up = true;
             $this->widget_skip_exact_match_on_affirmative_follow_up = true;
             $this->widget_affirmative_follow_up_max_tokens = 140;
@@ -225,7 +231,7 @@ class OrganizationManager extends Component
     public function cancelEdit()
     {
         $this->showEditForm = false;
-        $this->reset(['name', 'slug', 'description', 'website_url', 'website', 'contact_email', 'contact_phone', 'supplementary_instruction', 'widget_skip_intent_on_affirmative_follow_up', 'widget_skip_exact_match_on_affirmative_follow_up', 'widget_affirmative_follow_up_max_tokens', 'editingOrgId']);
+        $this->reset(['name', 'slug', 'description', 'organization_type', 'website_url', 'website', 'contact_email', 'contact_phone', 'supplementary_instruction', 'widget_skip_intent_on_affirmative_follow_up', 'widget_skip_exact_match_on_affirmative_follow_up', 'widget_affirmative_follow_up_max_tokens', 'editingOrgId']);
         $this->widget_skip_intent_on_affirmative_follow_up = true;
         $this->widget_skip_exact_match_on_affirmative_follow_up = true;
         $this->widget_affirmative_follow_up_max_tokens = 140;

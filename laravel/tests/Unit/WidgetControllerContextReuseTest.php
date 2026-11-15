@@ -22,6 +22,46 @@ class WidgetControllerContextReuseTest extends TestCase
         parent::tearDown();
     }
 
+    public function test_personalized_greeting_uses_safe_first_name(): void
+    {
+        $controller = $this->controller();
+        $organization = new Organization(['name' => 'Example School']);
+
+        $greeting = $this->invokePrivate($controller, 'buildSimpleGreetingResponse', [
+            $organization, ['name' => 'Eva Sharma'],
+        ]);
+        $this->assertSame('Hi Eva! Welcome to Example School. How can we help you today?', $greeting);
+
+        $anonymous = $this->invokePrivate($controller, 'buildSimpleGreetingResponse', [
+            $organization, ['name' => 'eva@example.com'],
+        ]);
+        $this->assertSame('Hello! Welcome to Example School. How can we help you today?', $anonymous);
+    }
+
+    public function test_short_yes_is_conversational_acknowledgement(): void
+    {
+        $controller = $this->controller();
+
+        $this->assertTrue($this->invokePrivate($controller, 'isMinimalAcknowledgementMessage', ['Yes']));
+        $this->assertTrue($this->invokePrivate($controller, 'isMinimalAcknowledgementMessage', ['Okay thank you']));
+        $this->assertFalse($this->invokePrivate($controller, 'isMinimalAcknowledgementMessage', ['What are admission fees?']));
+    }
+
+    public function test_farewell_does_not_append_contact_details(): void
+    {
+        $controller = $this->controller();
+        $organization = new Organization([
+            'name' => 'Example School',
+            'settings' => ['contact_email' => 'support@example.com', 'contact_phone' => '1234567890'],
+        ]);
+        $response = $this->invokePrivate($controller, 'buildContextualFarewellResponse', [
+            $organization, 'test-session', '', ['name' => 'Eva Sharma'],
+        ]);
+
+        $this->assertStringNotContainsString('support@example.com', $response);
+        $this->assertStringNotContainsString('1234567890', $response);
+    }
+
     public function test_mobile_phone_allowed_is_not_contact_query(): void
     {
         $controller = $this->controller();
@@ -56,6 +96,21 @@ class WidgetControllerContextReuseTest extends TestCase
 
         $this->assertStringContainsString($faqPhone, $preserved);
         $this->assertStringContainsString('+918117812340', $sanitized);
+    }
+
+    public function test_new_salary_or_vacancy_request_cannot_repeat_previous_answer(): void
+    {
+        $controller = $this->controller();
+        foreach (['Min salary AO', 'Any vacancy image', 'Which documents required?'] as $query) {
+            $decision = $this->invokePrivate($controller, 'canReusePreviousAssistantAnswerForCurrentQuestion', [
+                $query,
+                'Please visit the careers page to apply.',
+                [['title' => 'Current vacancies', 'content' => 'Visit the careers page', 'data_type' => 'faq']],
+                ['use_context' => true], false, false, false, ['needs_retrieval' => false],
+            ]);
+            $this->assertFalse($decision['can_reuse'], $query);
+            $this->assertSame('new_fact_request_requires_answer', $decision['reason']);
+        }
     }
 
     public function test_fresh_topic_blocks_previous_answer_reuse(): void
@@ -805,6 +860,52 @@ class WidgetControllerContextReuseTest extends TestCase
             "Understood. We won't continue with service information. Take care!",
             $this->invokePrivate($controller, 'buildServiceDeclineResponse', ["I don't want any services"])
         );
+    }
+
+    public function test_no_context_fallback_does_not_inject_unrelated_scope_instruction(): void
+    {
+        $controller = $this->controller();
+        $organization = new Organization([
+            'website' => 'https://example.com',
+            'contact_email' => 'support@example.com',
+            'contact_phone' => '+911234567890',
+            'settings' => [
+                'scope_instruction' => 'We sell artworks and do not provide standalone shipping services.',
+            ],
+        ]);
+        $organization->id = 999;
+
+        $response = $this->invokePrivate($controller, 'buildUnsupportedNoContextFallbackResponse', [
+            $organization,
+            'Will it definitely be published?',
+        ]);
+
+        $this->assertStringContainsString("We don't have enough information about your query right now.", $response);
+        $this->assertStringContainsString('Email: support@example.com', $response);
+        $this->assertStringNotContainsString('shipping', strtolower($response));
+        $this->assertStringNotContainsString('sell artworks', strtolower($response));
+    }
+
+    public function test_visitor_continuity_key_is_stable_for_same_email_and_not_name_only(): void
+    {
+        $controller = $this->controller();
+
+        $a = $this->invokePrivate($controller, 'buildVisitorContinuityKey', [[
+            'email' => ' Test.User@Example.com ',
+            'name' => 'Test User',
+        ]]);
+        $b = $this->invokePrivate($controller, 'buildVisitorContinuityKey', [[
+            'email' => 'test.user@example.com',
+            'name' => 'Different Display Name',
+        ]]);
+        $nameOnly = $this->invokePrivate($controller, 'buildVisitorContinuityKey', [[
+            'name' => 'Test User',
+        ]]);
+
+        $this->assertNotNull($a);
+        $this->assertSame($a, $b);
+        $this->assertMatchesRegularExpression('/^[a-f0-9]{64}$/', $a);
+        $this->assertNull($nameOnly);
     }
 
     private function controller(): WidgetController

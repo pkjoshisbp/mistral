@@ -1017,7 +1017,7 @@
     <!-- Schema.org Structured Data -->
     <script type="application/ld+json">
     {
-        "@context": "https://schema.org",
+        "@@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "name": "AI Chat Support",
         "applicationCategory": "BusinessApplication",

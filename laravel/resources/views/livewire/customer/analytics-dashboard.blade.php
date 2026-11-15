@@ -1,4 +1,4 @@
-<div>
+<div data-analytics-realtime="organization" data-analytics-org="{{ $organization?->id }}">
     <section class="content-header">
         <div class="container-fluid">
             <div class="row mb-2">
@@ -26,11 +26,13 @@
                         </div>
                         <div class="col-md-3">
                             <label>Period</label>
-                            <select wire:model="period" class="form-control">
-                                <option value="1">Last 24 Hours</option>
+                            <select wire:model.live="period" class="form-control">
+                                <option value="today">Today</option>
+                                <option value="yesterday">Yesterday</option>
                                 <option value="7">Last 7 Days</option>
                                 <option value="30">Last 30 Days</option>
                                 <option value="90">Last 90 Days</option>
+                                <option value="custom">Custom Range</option>
                             </select>
                         </div>
                         <div class="col-md-3 d-flex align-items-end">
@@ -38,6 +40,19 @@
                                 <i class="fas fa-sync"></i> Refresh
                             </button>
                         </div>
+                        @if($period === 'custom')
+                            <div class="col-md-3 mt-2">
+                                <label>From</label>
+                                <input type="date" wire:model.live="startDateInput" class="form-control">
+                            </div>
+                            <div class="col-md-3 mt-2">
+                                <label>To</label>
+                                <input type="date" wire:model.live="endDateInput" class="form-control">
+                            </div>
+                            @if($startDateInput && $endDateInput && $startDateInput > $endDateInput)
+                                <div class="col-12 text-danger mt-2">Start date must not be after end date.</div>
+                            @endif
+                        @endif
                     </div>
                 </div>
             </div>

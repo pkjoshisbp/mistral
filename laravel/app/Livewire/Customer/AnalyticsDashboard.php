@@ -3,13 +3,16 @@
 namespace App\Livewire\Customer;
 
 use Livewire\Component;
+use Livewire\Attributes\On;
 use App\Models\Analytics;
 use App\Models\Lead;
 use Carbon\Carbon;
 
 class AnalyticsDashboard extends Component
 {
-    public $period = 7; // days
+    public $period = 'today';
+    public $startDateInput = '';
+    public $endDateInput = '';
     public $analytics = [];
     public $metrics = [];
     public $organization;
@@ -27,6 +30,32 @@ class AnalyticsDashboard extends Component
         $this->loadAnalytics();
     }
 
+    public function updatedStartDateInput() { if ($this->period === 'custom') $this->loadAnalytics(); }
+    public function updatedEndDateInput() { if ($this->period === 'custom') $this->loadAnalytics(); }
+
+    protected function dateWindow(): ?array
+    {
+        if ($this->period === 'custom') {
+            if (!$this->startDateInput || !$this->endDateInput) return null;
+            try {
+                $start = Carbon::createFromFormat('!Y-m-d', $this->startDateInput);
+                $end = Carbon::createFromFormat('!Y-m-d', $this->endDateInput);
+                if ($start->gt($end)) return null;
+                return [$start->startOfDay(), $end->endOfDay()];
+            } catch (\Throwable $e) { return null; }
+        }
+        if ($this->period === 'today') return [Carbon::today(), Carbon::today()->endOfDay()];
+        if ($this->period === 'yesterday') return [Carbon::yesterday(), Carbon::yesterday()->endOfDay()];
+        if (!in_array((string) $this->period, ['7', '30', '90'], true)) return null;
+        return [Carbon::today()->subDays((int) $this->period - 1), Carbon::today()->endOfDay()];
+    }
+
+    #[On('analytics-updated')]
+    public function refreshOnAnalyticsEvent($organizationId): void
+    {
+        if ((int) $organizationId === (int) ($this->organization?->id)) $this->loadAnalytics();
+    }
+
     public function loadAnalytics()
     {
         if (!$this->organization) {
@@ -35,11 +64,17 @@ class AnalyticsDashboard extends Component
             return;
         }
 
-        $startDate = Carbon::now()->subDays($this->period);
+        $window = $this->dateWindow();
+        if (!$window) {
+            $this->analytics = [];
+            $this->metrics = [];
+            return;
+        }
+        [$startDate, $endDate] = $window;
         $orgId = $this->organization->id;
 
         $analyticsData = Analytics::where('organization_id', $orgId)
-            ->where('created_at', '>=', $startDate)
+            ->whereBetween('created_at', [$startDate, $endDate])
             ->orderBy('created_at', 'desc')
             ->get();
 
@@ -54,7 +89,7 @@ class AnalyticsDashboard extends Component
         ];
 
         $leadData = Lead::where('organization_id', $orgId)
-            ->where('created_at', '>=', $startDate)
+            ->whereBetween('created_at', [$startDate, $endDate])
             ->get();
 
         $totalLeads = $leadData->count();
@@ -143,7 +178,7 @@ class AnalyticsDashboard extends Component
         });
 
         $this->analytics['daily_stats'] = Analytics::where('organization_id', $orgId)
-            ->where('created_at', '>=', $startDate)
+            ->whereBetween('created_at', [$startDate, $endDate])
             ->selectRaw('DATE(created_at) as date, 
                         COUNT(*) as total_events,
                         COUNT(CASE WHEN event_type IN ("page_view","widget_open") THEN 1 END) as page_views,

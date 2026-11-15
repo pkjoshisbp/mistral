@@ -139,6 +139,12 @@
                             <small class="text-muted d-block mt-1">Tip: paste images directly into the text area (max 1200px). Allowed tags: p, br, strong, b, em, i, ul, ol, li, a, img, code, pre, blockquote, h1–h6.</small>
                             @error('answer')<small class="text-danger">{{ $message }}</small>@enderror
                         </div>
+                        <div class="col-md-12 mb-2">
+                            <label>Response Guidance <small class="text-muted">(Optional; for AI-generated answers when this FAQ is used)</small></label>
+                            <textarea wire:model="response_guidance" maxlength="2000" rows="3" class="form-control" placeholder="e.g., If the request is ambiguous, ask one clarifying question before providing an answer."></textarea>
+                            <small class="text-muted">Guidance is stored separately from factual FAQ content. Direct FAQ answers may bypass the AI model.</small>
+                            @error('response_guidance')<small class="text-danger">{{ $message }}</small>@enderror
+                        </div>
                         <div class="col-md-12 mb-2"><label>Follow-up Question <small class="text-muted">(Optional - shown after answer)</small></label><input type="text" wire:model="follow_up" class="form-control" placeholder="e.g., We also offer related services. Would you like to know more about them?"><small class="text-muted d-block mt-1">Keep follow-up short and relevant to the current answer.</small></div>
                         <div class="col-md-3 mb-2"><label>Sort Order</label><input type="number" wire:model="sort_order" class="form-control"></div>
                         <div class="col-md-3 mb-2"><label>Status</label><select wire:model="is_active" class="form-control"><option value="1">Active</option><option value="0">Inactive</option></select></div>

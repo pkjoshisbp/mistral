@@ -19,6 +19,7 @@ class Faqs extends Component
     public $question = '';
     public $answer = '';
     public $follow_up = '';
+    public $response_guidance = '';
     public $category = '';
     public $keywords = '';
     public $sort_order = 0;
@@ -34,7 +35,8 @@ class Faqs extends Component
     protected $rules = [
         'question' => 'required|string|min:3',
     'answer' => 'required|string|min:3',
-        'follow_up' => 'nullable|string',
+        'follow_up' => 'nullable|string|max:2000',
+        'response_guidance' => 'nullable|string|max:2000',
         'category' => 'nullable|string',
         'keywords' => 'nullable|string',
         'sort_order' => 'nullable|integer',
@@ -116,7 +118,7 @@ class Faqs extends Component
     public function resetForm()
     {
     $this->editingId = null;
-    $this->question = $this->answer = $this->follow_up = $this->category = $this->keywords = '';
+    $this->question = $this->answer = $this->follow_up = $this->response_guidance = $this->category = $this->keywords = '';
         $this->sort_order = 0;
         $this->is_active = true;
         $this->is_starter_prompt = false;
@@ -138,6 +140,7 @@ class Faqs extends Component
             'editingId' => $this->editingId,
             'question' => (string) $this->question,
             'answer' => (string) $this->answer,
+            'response_guidance' => (string) $this->response_guidance,
             'category' => (string) $this->category,
             'keywords' => (string) $this->keywords,
             'sort_order' => (int) $this->sort_order,
@@ -157,6 +160,7 @@ class Faqs extends Component
             'editingId' => $this->editingId,
             'question' => (string) $this->question,
             'answer' => (string) $this->answer,
+            'response_guidance' => (string) $this->response_guidance,
             'category' => (string) $this->category,
             'keywords' => (string) $this->keywords,
             'sort_order' => (int) $this->sort_order,
@@ -272,6 +276,7 @@ class Faqs extends Component
                 'answer' => $htmlContent,
                 'answer_markdown' => null,
                 'follow_up' => $this->follow_up,
+                'response_guidance' => trim((string) $this->response_guidance),
                 'category' => $this->category,
                 'keywords' => $this->keywords,
                 'sort_order' => $this->sort_order,
@@ -301,6 +306,7 @@ class Faqs extends Component
         $this->question = $f->question;
     $this->answer = $f->answer;
         $this->follow_up = $f->follow_up;
+        $this->response_guidance = (string) ($f->response_guidance ?? '');
         $this->category = $f->category;
         $this->keywords = $f->keywords;
         $this->sort_order = $f->sort_order ?? 0;
@@ -329,6 +335,7 @@ class Faqs extends Component
                 'answer' => $htmlContent,
                 'answer_markdown' => null,
                 'follow_up' => $this->follow_up,
+                'response_guidance' => trim((string) $this->response_guidance),
                 'category' => $this->category,
                 'keywords' => $this->keywords,
                 'sort_order' => $this->sort_order,

@@ -23,7 +23,7 @@ class WidgetQueryRoutingTest extends TestCase
     public function test_explicit_handoff_commands_and_negations(): void
     {
         $routing = new WidgetQueryRouting();
-        foreach (['ESCALATE', 'escalate!', 'Please escalate this issue', 'human please', 'live agent',
+        foreach (['ESCALATE', 'escalate!', 'esclate', 'escalte', 'Please esclate!', 'Please escalate this issue', 'human please', 'live agent',
             'Connect me to a human', 'Can you escalate my case?', 'I want a human', 'talk to an agent',
             'transfer me to a representative', 'I need a human about order #1234'] as $query) {
             $this->assertTrue($routing->requestsHuman($query), $query);
@@ -33,6 +33,35 @@ class WidgetQueryRoutingTest extends TestCase
             'Escalade replacement parts', 'human anatomy model', 'Do you sell forceps?'] as $query) {
             $this->assertFalse($routing->requestsHuman($query), $query);
         }
+    }
+
+    public function test_typo_retrieval_is_conservative_and_uses_candidate_vocabulary(): void
+    {
+        $ai = (new ReflectionClass(AiAgentService::class))->newInstanceWithoutConstructor();
+        $close = new \ReflectionMethod($ai, 'hasCloseRetrievalTerm');
+        $this->assertTrue($close->invoke($ai, 'vaccancy', 'teaching vacancy careers'));
+        $this->assertTrue($close->invoke($ai, 'instrumnts', 'instruments medical supplies'));
+        $this->assertFalse($close->invoke($ai, 'forceps', 'scalpels scissors'));
+        $this->assertFalse($close->invoke($ai, 'sku-123', 'sku-124'));
+        $this->assertFalse($close->invoke($ai, 'red', 'bed'));
+        $this->assertFalse($close->invoke($ai, 'unavailable', 'available stock'));
+        $this->assertFalse($close->invoke($ai, 'invalid', 'valid certificate'));
+    }
+
+    public function test_common_greetings_and_closings_do_not_require_knowledge_search(): void
+    {
+        $controller = (new ReflectionClass(WidgetController::class))->newInstanceWithoutConstructor();
+        $greeting = new \ReflectionMethod($controller, 'isGreetingOnlyMessage');
+        $closing = new \ReflectionMethod($controller, 'isMinimalAcknowledgementMessage');
+        foreach (['Hello sir', 'Hello good morning', 'Good morning madam', 'Hello team', 'hii', 'hlo', 'helo', 'helloo', 'halo', 'hy', 'namaste'] as $query) {
+            $this->assertTrue($greeting->invoke($controller, $query), $query);
+        }
+        foreach (['Hello, I need forceps', 'hi I want to sell art', 'halo lighting fixture',
+            'hello I am looking for a job', 'hi need product details', 'help'] as $actualRequest) {
+            $this->assertFalse($greeting->invoke($controller, $actualRequest), $actualRequest);
+        }
+        $this->assertTrue($closing->invoke($controller, 'Thank you good day'));
+        $this->assertFalse($closing->invoke($controller, 'Thank you, what is the price?'));
     }
 
     public function test_missing_understanding_does_not_make_arbitrary_text_a_product(): void
@@ -118,6 +147,81 @@ class WidgetQueryRoutingTest extends TestCase
         $this->assertFalse($route['requires_product_resolution']);
         $this->assertArrayNotHasKey('product_candidate', $route['slots']);
         $this->assertNotContains('product_lookup', $route['signals']);
+    }
+
+
+    public function test_query_understanding_can_semantically_skip_retrieval_for_answerable_follow_up(): void
+    {
+        $ai = (new ReflectionClass(AiAgentService::class))->newInstanceWithoutConstructor();
+        $normalize = new \ReflectionMethod($ai, 'normalizeQueryUnderstandingResult');
+
+        $result = $normalize->invoke($ai, [
+            'intent' => 'follow_up',
+            'is_follow_up' => true,
+            'rewritten_query' => 'Is publication of my submitted artwork guaranteed?',
+            'conversation_answerability' => 'sufficient',
+            'needs_retrieval' => false,
+            'missing_facts' => [],
+            'search_targets' => ['faq', 'website'],
+        ], "It's going to be published for sure?", false);
+
+        $this->assertTrue($result['is_follow_up']);
+        $this->assertSame('sufficient', $result['conversation_answerability']);
+        $this->assertFalse($result['needs_retrieval']);
+        $this->assertSame([], $result['missing_facts']);
+        $this->assertSame('Is publication of my submitted artwork guaranteed?', $result['rewritten_query']);
+    }
+
+    public function test_query_understanding_keeps_direct_answer_only_for_sufficient_no_retrieval_follow_up(): void
+    {
+        $ai = (new ReflectionClass(AiAgentService::class))->newInstanceWithoutConstructor();
+        $normalize = new \ReflectionMethod($ai, 'normalizeQueryUnderstandingResult');
+
+        $direct = $normalize->invoke($ai, [
+            'intent' => 'follow_up',
+            'is_follow_up' => true,
+            'rewritten_query' => 'Which credit plan is best for a new user?',
+            'conversation_answerability' => 'sufficient',
+            'needs_retrieval' => false,
+            'missing_facts' => [],
+            'direct_answer' => 'Starter Credits is the lowest-cost option for light initial usage.',
+            'search_targets' => ['none'],
+        ], 'Which one should I start with?', false);
+
+        $this->assertSame('Starter Credits is the lowest-cost option for light initial usage.', $direct['direct_answer']);
+
+        $needsLookup = $normalize->invoke($ai, [
+            'intent' => 'follow_up',
+            'is_follow_up' => true,
+            'rewritten_query' => 'How long does artwork review take?',
+            'conversation_answerability' => 'insufficient',
+            'needs_retrieval' => true,
+            'missing_facts' => ['review timeline'],
+            'direct_answer' => 'It takes three days.',
+            'search_targets' => ['faq'],
+        ], 'How long does it take?', false);
+
+        $this->assertSame('', $needsLookup['direct_answer']);
+    }
+
+    public function test_query_understanding_requires_retrieval_when_follow_up_has_new_fact_gap(): void
+    {
+        $ai = (new ReflectionClass(AiAgentService::class))->newInstanceWithoutConstructor();
+        $normalize = new \ReflectionMethod($ai, 'normalizeQueryUnderstandingResult');
+
+        $result = $normalize->invoke($ai, [
+            'intent' => 'follow_up',
+            'is_follow_up' => true,
+            'rewritten_query' => 'How long does artwork review take?',
+            'conversation_answerability' => 'insufficient',
+            'needs_retrieval' => true,
+            'missing_facts' => ['artwork review timeline'],
+            'search_targets' => ['faq', 'website'],
+        ], 'How long does it take?', false);
+
+        $this->assertSame('insufficient', $result['conversation_answerability']);
+        $this->assertTrue($result['needs_retrieval']);
+        $this->assertSame(['artwork review timeline'], $result['missing_facts']);
     }
 
     public function test_controller_escalation_reason_recognizes_command_and_semantic_intent(): void

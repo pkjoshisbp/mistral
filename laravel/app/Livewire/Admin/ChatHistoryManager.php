@@ -135,6 +135,11 @@ class ChatHistoryManager extends Component
         $agent = Auth::user();
         $agentName = $agent?->name ?: 'Support Agent';
 
+        if (!app(\App\Services\ConversationOwnershipService::class)->claim($conversation, (int) $agent->id)) {
+            session()->flash('error', 'This conversation is assigned to another agent or is closed.');
+            return;
+        }
+
         $agentMessage = ChatMessage::create([
             'conversation_id' => $conversation->id,
             'sender_type' => 'agent',
@@ -144,17 +149,6 @@ class ChatHistoryManager extends Component
             'metadata' => [
                 'agent_user_id' => $agent?->id,
             ]
-        ]);
-
-        $conversation->update([
-            // chat_conversations.status is the lifecycle state; human control is
-            // represented separately by agent_status.
-            'status' => 'active',
-            'agent_status' => 'agent_active',
-            'assigned_agent_id' => $conversation->assigned_agent_id ?: $agent?->id,
-            'agent_assigned_at' => $conversation->agent_assigned_at ?: now(),
-            'agent_last_active_at' => now(),
-            'last_activity_at' => now(),
         ]);
 
         $visitorNotificationService = app(\App\Services\AgentReplyVisitorNotificationService::class);
@@ -213,8 +207,14 @@ class ChatHistoryManager extends Component
         if ($this->organizationId) {
             $query->where('organization_id', $this->organizationId); 
         }
-        if ($this->dateFrom) { $query->whereDate('created_at','>=',$this->dateFrom); }
-        if ($this->dateTo) { $query->whereDate('created_at','<=',$this->dateTo); }
+        if ($this->focusConversation && is_numeric($this->focusConversation)) {
+            // Deep links from the AI quality review must show the exact
+            // conversation, regardless of pagination or default date filters.
+            $query->whereKey((int) $this->focusConversation);
+        } else {
+            if ($this->dateFrom) { $query->whereDate('created_at','>=',$this->dateFrom); }
+            if ($this->dateTo) { $query->whereDate('created_at','<=',$this->dateTo); }
+        }
 
         $conversations = $query->orderByDesc('created_at')->paginate(15);
         $organizations = Organization::orderBy('name')->get();

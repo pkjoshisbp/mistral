@@ -235,10 +235,7 @@ document.addEventListener('DOMContentLoaded', function () {
         if (typeof $ !== 'undefined') $('#custChatConvModal').modal('hide');
     });
     $(document).on('hidden.bs.modal', '#custChatConvModal', function () {
-        // Resolve the component that owns this modal. The customer layout can
-        // contain other Livewire components before ChatHistory, so selecting the
-        // first [wire:id] in the document can call this method on the wrong one.
-        var component = window.Livewire && this.closest('[wire\\:id]');
+        var component = window.Livewire && document.querySelector('[wire\\:id]');
         if (component) Livewire.find(component.getAttribute('wire:id')).call('closeConversationModal');
     });
 });

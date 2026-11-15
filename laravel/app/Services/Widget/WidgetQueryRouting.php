@@ -13,6 +13,13 @@ class WidgetQueryRouting
             return false;
         }
 
+        // A short, misspelled escalation command should not fall into product search.
+        // Restrict fuzzy matching to standalone commands (not product descriptions).
+        if (preg_match('/^(?:please\s+)?([a-z]{5,12})(?:\s+please)?[.!?]*$/i', $message, $shortCommand)
+            && levenshtein(strtolower($shortCommand[1]), 'escalate') <= 2) {
+            return true;
+        }
+
         foreach ([
             '/^(?:please\s+)?(?:escalate|handoff|hand\s+off|human|live\s+agent|agent|representative)(?:\s+(?:please|now|asap|this|this\s+(?:chat|issue|conversation)|my\s+(?:issue|case)))?[.!?]*$/iu',
             '/\b(?:please\s+escalate|(?:can|could|would)\s+you\s+(?:please\s+)?escalate|escalate\s+(?:this|my)\s+(?:issue|case|chat|conversation))\b/iu',

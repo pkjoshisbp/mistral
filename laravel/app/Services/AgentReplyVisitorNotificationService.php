@@ -50,7 +50,7 @@ class AgentReplyVisitorNotificationService
             $visitorSentAt = $lastVisitorMessage->sent_at ?? $lastVisitorMessage->created_at;
             $agentSentAt = $agentMessage->sent_at ?? $agentMessage->created_at ?? now();
             if ($visitorSentAt) {
-                $inactiveMinutes = max(0, (int) floor($visitorSentAt->diffInMinutes($agentSentAt)));
+                $inactiveMinutes = max(0, (int) floor($visitorSentAt->diffInMinutes($agentSentAt, true)));
             }
         }
 

@@ -298,11 +298,16 @@ GRAPHQL,
         }
 
         $url = 'https://' . $integration->shop . '/admin/api/' . $this->apiVersion . '/graphql.json';
+        try {
+            $token = app(ShopifyOfflineTokenService::class)->accessToken($integration);
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'message' => 'Shopify authorization unavailable.'];
+        }
 
         try {
             $response = Http::timeout(20)
                 ->withHeaders([
-                    'X-Shopify-Access-Token' => $integration->access_token,
+                    'X-Shopify-Access-Token' => $token,
                     'Content-Type' => 'application/json',
                     'Accept' => 'application/json',
                 ])

@@ -207,7 +207,7 @@ document.addEventListener('DOMContentLoaded', function () {
     });
     // When modal is dismissed via backdrop/ESC, sync Livewire state
     $(document).on('hidden.bs.modal', '#chatConvModal', function () {
-        var component = window.Livewire && this.closest('[wire\\:id]');
+        var component = window.Livewire && document.querySelector('[wire\\:id]');
         if (component) {
             var id = component.getAttribute('wire:id');
             if (id) Livewire.find(id).call('closeConversationModal');
@@ -228,7 +228,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     });
     $(document).on('hidden.bs.modal', '#debugModal', function () {
-        var component = window.Livewire && this.closest('[wire\\:id]');
+        var component = window.Livewire && document.querySelector('[wire\\:id]');
         if (component) {
             var id = component.getAttribute('wire:id');
             if (id) Livewire.find(id).call('closeDebugModal');

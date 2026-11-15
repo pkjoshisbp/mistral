@@ -142,6 +142,12 @@
                             @error('answer')<small class="text-danger">{{ $message }}</small>@enderror
                         </div>
                         <div class="col-md-12 mb-2">
+                            <label>Response Guidance <small class="text-muted">(Optional - applied only when this FAQ is selected for an AI-generated answer)</small></label>
+                            <textarea wire:model="response_guidance" class="form-control" rows="3" maxlength="2000" placeholder="e.g., If the request is ambiguous, ask one clarifying question before providing an answer."></textarea>
+                            <small class="text-muted">Use for answer style or clarification guidance. Do not place credentials or override platform safety rules. Direct FAQ responses may bypass the AI model.</small>
+                            @error('response_guidance')<small class="text-danger">{{ $message }}</small>@enderror
+                        </div>
+                        <div class="col-md-12 mb-2">
                             <label>Follow-up Question <small class="text-muted">(Optional - shown after answer)</small></label>
                             <input type="text" wire:model="follow_up" class="form-control" placeholder="e.g., We also offer related services. Would you like to know more about them?">
                             <small class="form-text text-muted">This question will be asked after providing the answer to guide further conversation.</small>

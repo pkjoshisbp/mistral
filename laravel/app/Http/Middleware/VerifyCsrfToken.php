@@ -2,10 +2,11 @@
 
 namespace App\Http\Middleware;
 
-use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken as Middleware;
+use Illuminate\Foundation\Http\Middleware\PreventRequestForgery as Middleware;
 
 class VerifyCsrfToken extends Middleware
 {
+
     public function handle($request, \Closure $next)
     {
         try {
@@ -15,13 +16,12 @@ class VerifyCsrfToken extends Middleware
                 throw $exception;
             }
 
-            // Never authenticate or replay credentials after a failed CSRF check.
-            // Redirect through the session middleware so the fresh page has a usable cookie.
             return redirect()->route('login')
                 ->with('error', 'Your login session expired. Please enter your password and try again.')
                 ->header('Cache-Control', 'no-store, private, max-age=0');
         }
     }
+
 
     /**
      * The URIs that should be excluded from CSRF verification.

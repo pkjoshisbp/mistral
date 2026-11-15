@@ -11,22 +11,6 @@
         const pushEnabled = @js($enabled);
         const subscribeUrl = @js(route('customer.push-subscriptions.store'));
         const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content;
-        const deviceKeyStorageKey = 'new-chat-push-device-key';
-
-        const getDeviceKey = () => {
-            try {
-                let deviceKey = window.localStorage.getItem(deviceKeyStorageKey);
-                if (!deviceKey) {
-                    deviceKey = window.crypto?.randomUUID?.()
-                        || Array.from(window.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
-                    window.localStorage.setItem(deviceKeyStorageKey, deviceKey);
-                }
-
-                return deviceKey;
-            } catch (error) {
-                return null;
-            }
-        };
 
         const base64UrlToUint8Array = (value) => {
             const padding = '='.repeat((4 - value.length % 4) % 4);
@@ -69,7 +53,6 @@
                     public_key: json.keys?.p256dh,
                     auth_token: json.keys?.auth,
                     content_encoding: window.PushManager?.supportedContentEncodings?.[0] || 'aes128gcm',
-                    device_key: getDeviceKey(),
                 }),
             });
 

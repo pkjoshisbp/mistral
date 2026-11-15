@@ -129,8 +129,9 @@
                                         <input class="form-check-input" type="checkbox" 
                                                wire:model.live="widgetSettings.collectEmail">
                                         <label class="form-check-label">
-                                            Collect visitor email before chat
+                                            Contact info required before chat
                                         </label>
+                                        <small class="form-text text-muted d-block">Enabled = name, email and phone are mandatory. Disabled = the contact form is optional and can be skipped.</small>
                                     </div>
                                 </div>
 

@@ -60,6 +60,14 @@ class ShopifyApiService
         }
 
         $url = "https://{$this->shopDomain}/admin/api/{$this->apiVersion}/{$endpoint}";
+        if ($this->integration) {
+            try {
+                $this->accessToken = app(ShopifyOfflineTokenService::class)->accessToken($this->integration);
+            } catch (\Throwable $e) {
+                Log::warning('Shopify API token unavailable', ['integration_id' => $this->integration->id]);
+                return null;
+            }
+        }
 
         try {
             $response = Http::withHeaders([
@@ -264,6 +272,9 @@ query FindProductBySku($query: String!) {
 GRAPHQL;
 
             try {
+                if ($this->integration) {
+                    $this->accessToken = app(ShopifyOfflineTokenService::class)->accessToken($this->integration);
+                }
                 $response = Http::timeout(10)
                     ->withHeaders([
                         'X-Shopify-Access-Token' => $this->accessToken,

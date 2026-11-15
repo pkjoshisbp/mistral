@@ -8,6 +8,7 @@ export default defineConfig({
                 'resources/css/app.css',
                 'resources/js/app.js',
                 'resources/js/payment.js',
+                'resources/js/agent-realtime.js',
             ],
             refresh: true,
         }),

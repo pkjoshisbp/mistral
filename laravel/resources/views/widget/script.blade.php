@@ -25,8 +25,9 @@
             this.lastAgentMessageId = 0;
             this.agentPoller = null;
             this.welcomeShown = false;
-            this.leadCaptured = this.checkLeadCaptured();
+            this.contactFields = this.normalizeContactFields(this.config.contactFields);
             this.userInfo = this.loadUserInfo();
+            this.leadCaptured = this.checkLeadCaptured();
             if (this.config.requireContactForGuests && !this.hasValidRequiredContact(this.userInfo)) {
                 this.leadCaptured = false;
             }
@@ -40,7 +41,6 @@
             this.wsPingTimer = null;
             this.wsShouldReconnect = true;
             this.isSending = false;
-            this.contactFields = this.normalizeContactFields(this.config.contactFields);
             this.starterPrompts = this.normalizeStarterPrompts(this.config.starterPrompts || []);
             this.starterPromptsShown = false;
             this.feedbackDelayMs = 8000;
@@ -61,21 +61,25 @@
         }
 
         checkLeadCaptured() {
-            // Check if lead was already captured for this organization
-            const key = `ai_lead_captured_${this.config.orgId}`;
-            return localStorage.getItem(key) === 'true';
+            // A submitted lead is remembered across visits. An optional-form skip is
+            // remembered only for the current browser tab/session so the form is not
+            // permanently suppressed for that visitor.
+            const capturedKey = `ai_lead_captured_${this.config.contactPolicyOrgId || this.config.orgId}`;
+            const skippedKey = `ai_lead_skipped_${this.config.orgId}`;
+            return localStorage.getItem(capturedKey) === 'true'
+                || sessionStorage.getItem(skippedKey) === 'true';
         }
 
         loadUserInfo() {
             // Load previously captured user info
-            const key = `ai_user_info_${this.config.orgId}`;
+            const key = `ai_user_info_${this.config.contactPolicyOrgId || this.config.orgId}`;
             const stored = localStorage.getItem(key);
             return stored ? JSON.parse(stored) : {};
         }
 
         saveLeadCaptured() {
             // Save lead captured status
-            const key = `ai_lead_captured_${this.config.orgId}`;
+            const key = `ai_lead_captured_${this.config.contactPolicyOrgId || this.config.orgId}`;
             localStorage.setItem(key, 'true');
         }
 
@@ -164,18 +168,33 @@
 
         saveUserInfo() {
             // Save user info for future sessions
-            const key = `ai_user_info_${this.config.orgId}`;
+            const key = `ai_user_info_${this.config.contactPolicyOrgId || this.config.orgId}`;
             localStorage.setItem(key, JSON.stringify(this.userInfo));
         }
 
         hasValidRequiredContact(userInfo) {
             const info = userInfo || {};
+            const name = String(info.name || '').trim();
             const email = String(info.email || '').trim();
             const phone = String(info.phone || '').trim();
             const emailRegex = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
             const phoneRegex = /^\+?[0-9][0-9\-\s()]{6,19}$/;
             const phoneDigits = (phone.match(/\d/g) || []).length;
-            return emailRegex.test(email) && phoneRegex.test(phone) && phoneDigits >= 7 && phoneDigits <= 15;
+
+            if (!name || !emailRegex.test(email) || !phoneRegex.test(phone) || phoneDigits < 7 || phoneDigits > 15) {
+                return false;
+            }
+
+            const customFields = info.custom_fields && typeof info.custom_fields === 'object'
+                ? info.custom_fields
+                : {};
+            for (const field of (this.contactFields || [])) {
+                if (!field.required) continue;
+                const value = String(customFields[field.key] || '').trim();
+                if (!value) return false;
+            }
+
+            return true;
         }
 
         normalizeContactFields(fields) {
@@ -876,23 +895,18 @@
                 // Track widget open
                 this.trackAnalytics('widget_open');
                 
-                // Check if user is logged in by looking for auth indicators
-                const isLoggedIn = document.querySelector('meta[name="user-authenticated"]') || 
-                                  document.body.classList.contains('logged-in') ||
-                                  (globalThis.window && globalThis.window.Laravel && globalThis.window.Laravel.user);
-                
-                // Show lead form if not captured yet AND user is not logged in
-                if (!this.leadCaptured && !isLoggedIn) {
+                // The widget is embedded on third-party sites, so host-page login markers
+                // (for example WordPress' body.logged-in class) must NOT bypass lead capture.
+                // Only contact data previously collected by this widget counts as captured.
+                if (!this.leadCaptured) {
                     this.showLeadForm();
                 } else {
-                    if (this.config.requireContactForGuests && !this.hasValidRequiredContact(this.userInfo) && !isLoggedIn) {
+                    if (this.config.requireContactForGuests && !this.hasValidRequiredContact(this.userInfo)) {
                         this.leadCaptured = false;
                         this.showLeadForm();
                         this.startAgentPolling();
                         return;
                     }
-                    this.leadCaptured = true; // Skip lead capture for logged in users
-                    this.saveLeadCaptured(); // Persist this state
                     const input = document.getElementById(this.ids.input);
                     if (input && !this.isMobile()) {
                         input.focus();
@@ -1755,12 +1769,13 @@
             }
             this.leadCaptured = true;
             this.saveLeadCaptured();
+            sessionStorage.removeItem(`ai_lead_skipped_${this.config.orgId}`);
             this.saveUserInfo();
 
             // Persist the lead to the server immediately, before any message is sent,
             // so visitors who fill the form but don't chat still appear in the Leads screen.
             try {
-                fetch(`${this.config.apiUrl}/widget/${this.config.orgId}/lead`, {
+                fetch(`${this.config.apiUrl}/widget/${this.config.contactPolicyOrgId || this.config.orgId}/lead`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
                     body: JSON.stringify({
@@ -1793,7 +1808,7 @@
                 return;
             }
             this.leadCaptured = true;
-            this.saveLeadCaptured();
+            sessionStorage.setItem(`ai_lead_skipped_${this.config.orgId}`, 'true');
             this.hideLeadForm();
         }
 
@@ -2186,9 +2201,7 @@
                 this.showLeadForm();
                 return;
             }
-            if (this.isSending) {
-                return;
-            }
+            // Pending fragments can be appended while a reply is being prepared.
             const input = document.getElementById(this.ids.input);
             if (!input) return;
             
@@ -2197,11 +2210,12 @@
             if (!message) return;
 
             const sendBtn = document.getElementById(this.ids.send);
-            this.isSending = true;
-            if (sendBtn) {
-                sendBtn.disabled = true;
+            if (this.pendingFragmentTimer) {
+                clearTimeout(this.pendingFragmentTimer);
+                this.pendingFragmentTimer = null;
             }
-
+            if (!this.pendingFragments) this.pendingFragments = [];
+            this.pendingFragments.push(message);
             this.removeStarterPrompts();
 
             // Track chat message
@@ -2214,7 +2228,30 @@
             this.addMessage(message, 'user');
             input.value = '';
 
-            // Show typing indicator
+            // Give visitors time to finish short, incomplete multi-part messages.
+            // A complete question goes through immediately; fragments are grouped.
+            const looksComplete = /[?。？！]$/.test(message) || message.length > 140;
+            if (this.isSending) return; // drained after the active reply finishes
+            if (!looksComplete) {
+                this.pendingFragmentTimer = setTimeout(() => {
+                    this.pendingFragmentTimer = null;
+                    this.flushPendingFragments();
+                }, 8000);
+                return;
+            }
+            return this.flushPendingFragments();
+        }
+
+        async flushPendingFragments() {
+            if (this.isSending || !this.pendingFragments?.length) return;
+            if (this.pendingFragmentTimer) {
+                clearTimeout(this.pendingFragmentTimer);
+                this.pendingFragmentTimer = null;
+            }
+            const message = this.pendingFragments.join('\n');
+            this.pendingFragments = [];
+            this.isSending = true;
+            const sendBtn = document.getElementById(this.ids.send);
             this.addTypingIndicator();
 
             try {
@@ -2315,8 +2352,12 @@
                 }
             } finally {
                 this.isSending = false;
-                if (sendBtn) {
-                    sendBtn.disabled = false;
+                if (sendBtn) sendBtn.disabled = false;
+                if (this.pendingFragments?.length) {
+                    this.pendingFragmentTimer = setTimeout(() => {
+                        this.pendingFragmentTimer = null;
+                        this.flushPendingFragments();
+                    }, 8000);
                 }
             }
 

@@ -24,6 +24,12 @@ class AgentConsole extends Component
         'conversation' => ['except' => null],
     ];
 
+    #[\Livewire\Attributes\On('conversation-ownership-updated')]
+    public function refreshOwnership(): void
+    {
+        // Re-render in response to a private Reverb notification.
+    }
+
     public function updatingSearch() { $this->resetPage(); }
     public function updatingActiveTab() { $this->resetPage(); }
 
@@ -77,13 +83,10 @@ class AgentConsole extends Component
 
         $agent = Auth::user();
 
-        $conversation->update([
-            'agent_status' => 'agent_active',
-            'assigned_agent_id' => $agent?->id,
-            'agent_assigned_at' => $conversation->agent_assigned_at ?: now(),
-            'agent_last_active_at' => now(),
-            'last_activity_at' => now(),
-        ]);
+        if (!app(\App\Services\ConversationOwnershipService::class)->claim($conversation, (int) $agent->id)) {
+            session()->flash('error', 'This conversation is already owned by another agent or is closed.');
+            return;
+        }
 
         session()->flash('success', 'Conversation assigned to you.');
     }
@@ -105,12 +108,10 @@ class AgentConsole extends Component
             return;
         }
 
-        $conversation->update([
-            'agent_status' => 'ai_active',
-            'assigned_agent_id' => null,
-            'agent_last_active_at' => now(),
-            'last_activity_at' => now(),
-        ]);
+        if (!app(\App\Services\ConversationOwnershipService::class)->release($conversation, (int) Auth::id())) {
+            session()->flash('error', 'Only the assigned agent can return this conversation to AI.');
+            return;
+        }
 
         session()->flash('success', 'Conversation returned to AI.');
     }
@@ -139,6 +140,7 @@ class AgentConsole extends Component
             'last_activity_at' => now(),
         ]);
 
+        app(\App\Services\ConversationOwnershipService::class)->broadcastState($conversation);
         session()->flash('success', 'Conversation closed.');
     }
 
@@ -169,6 +171,11 @@ class AgentConsole extends Component
         $agent = Auth::user();
         $agentName = $agent?->name ?: 'Support Agent';
 
+        if (!app(\App\Services\ConversationOwnershipService::class)->claim($conversation, (int) $agent->id)) {
+            session()->flash('error', 'This conversation is assigned to another agent or is closed.');
+            return;
+        }
+
         $agentMessage = ChatMessage::create([
             'conversation_id' => $conversation->id,
             'sender_type' => 'agent',
@@ -180,16 +187,10 @@ class AgentConsole extends Component
             ]
         ]);
 
-        $conversation->update([
-            'agent_status' => 'agent_active',
-            'assigned_agent_id' => $conversation->assigned_agent_id ?: $agent?->id,
-            'agent_assigned_at' => $conversation->agent_assigned_at ?: now(),
-            'agent_last_active_at' => now(),
-            'last_activity_at' => now(),
-        ]);
-
         $visitorNotificationService = app(\App\Services\AgentReplyVisitorNotificationService::class);
         $visitorNotification = $visitorNotificationService->notify($conversation, $agentMessage);
+
+        app(\App\Services\ConversationOwnershipService::class)->broadcastState($conversation);
 
         $this->replyMessage[$conversationId] = '';
         session()->flash('success', $visitorNotificationService->successMessage($visitorNotification));
@@ -257,6 +258,7 @@ class AgentConsole extends Component
             'conversations' => $conversations,
             'counts' => $counts,
             'orgTimezone' => $org->timezone ?: config('app.timezone', 'UTC'),
+            'orgId' => $org->id,
         ])->layout('layouts.customer');
     }
 }

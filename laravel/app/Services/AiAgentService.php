@@ -784,7 +784,7 @@ PROMPT;
                         'expansion_threshold' => $expansionThreshold,
                     ]);
 
-                    $expandedQuery = $this->expandQueryForLowConfidence($originalQuery, $firstPassMaxScore);
+                    $expandedQuery = $this->expandQueryForLowConfidence($originalQuery, $firstPassMaxScore, $this->retrievalOrganizationContext($collectionName));
 
                     if ($expandedQuery !== $originalQuery) {
                         $expandedEmbedding = $this->embed($expandedQuery);
@@ -1180,6 +1180,14 @@ PROMPT;
                     $lexicalBoost += 0.14;
                     $auxMatches++;
                 }
+                // Recover a small spelling error only against THIS retrieved item's
+                // title/keywords. Never rewrite product names or borrow other tenants' terms.
+                if (!$inEntity && !$inKeywords && !$inTitle && !$inContent && !$inAux
+                    && $this->hasCloseRetrievalTerm($term, $titleNorm . ' ' . $keywordsNorm)) {
+                    $matched++;
+                    $lexicalBoost += 0.18; // weaker than an exact keyword/title match
+                    $keywordMatches++;
+                }
             }
 
             $queryEntityHitCount = 0;
@@ -1265,6 +1273,33 @@ PROMPT;
         });
 
         return $rescored;
+    }
+
+    /** Conservative typo recovery for lexical reranking; no cross-organization dictionary. */
+    private function hasCloseRetrievalTerm(string $term, string $candidateText): bool
+    {
+        if (strlen($term) < 5 || strlen($term) > 32 || !ctype_alpha($term)) {
+            return false;
+        }
+        $distanceLimit = strlen($term) >= 9 ? 2 : 1;
+        foreach (array_unique(preg_split('/\s+/', $candidateText) ?: []) as $candidate) {
+            if (!ctype_alpha($candidate) || abs(strlen($candidate) - strlen($term)) > $distanceLimit
+                || strlen($candidate) < 5 || strlen($candidate) > 32) {
+                continue;
+            }
+            // Never fuzzily equate opposites such as valid/invalid or available/unavailable.
+            $opposite = false;
+            foreach (['un', 'in', 'im', 'ir', 'il', 'non'] as $prefix) {
+                if (($term === $prefix . $candidate) || ($candidate === $prefix . $term)) {
+                    $opposite = true;
+                    break;
+                }
+            }
+            if (!$opposite && levenshtein($term, $candidate) <= $distanceLimit) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function extractLexicalTermsForRerank(string $query): array
@@ -1832,22 +1867,44 @@ Rules:
      * @param  float  $bestScore      Score of the best first-pass result (for logging)
      * @return string  Expanded query, or original if expansion fails / adds nothing
      */
-    private function expandQueryForLowConfidence(string $originalQuery, float $bestScore): string
+    /**
+     * Minimal trusted organization identity for retrieval rewrites.
+     * The collection comes from the active organization; no user-supplied org selection.
+     */
+    private function retrievalOrganizationContext(string $collectionName): string
+    {
+        try {
+            $organization = \App\Models\Organization::query()->get(['name', 'slug', 'description', 'settings'])
+                ->first(fn ($org) => str_replace('-', '_', $org->slug) === $collectionName);
+            if (!$organization) return '';
+            $type = (string) data_get($organization->settings, 'organization_type', '');
+            return "Organization: " . mb_substr($organization->name, 0, 100)
+                . "\nType: " . mb_substr($type, 0, 120)
+                . "\nBusiness context: " . mb_substr(strip_tags($organization->description ?? ''), 0, 450);
+        } catch (\Throwable $e) {
+            return '';
+        }
+    }
+
+    private function expandQueryForLowConfidence(string $originalQuery, float $bestScore, string $organizationContext = ''): string
     {
         try {
             $systemPrompt = <<<'PROMPT'
 You are a search query expander for a knowledge-base retrieval system.
 Given a user query, rewrite it into a richer retrieval phrase by:
-- Spelling out abbreviations (e.g. TGT → Trained Graduate Teacher, CBC → Complete Blood Count)
+- Correcting obvious spelling mistakes in common words and intent words (e.g. vaccancy → vacancy); do not guess at brand names, model numbers, SKUs or personal names
+- Spelling out abbreviations only when their meaning is clear from the query (e.g. TGT → Trained Graduate Teacher)
 - Adding domain-specific synonyms (e.g. "apply" → "apply vacancy job opening recruitment")
-- Keeping all original keywords
+- Keeping the meaning and distinctive original names, numbers and entities, but use corrected spellings instead of misspelled common words
 - Removing filler words (for, the, a, an)
-- Output a SINGLE short phrase (max 15 words). No lists, no explanation.
+- Understand the visitor query regardless of language, dialect, script or transliteration, including mixed-language text and regional languages written with Roman letters; translate intended meaning into clear English for retrieval
+- Use organization context only to disambiguate terms; never invent facts or override explicit user meaning
+- Output a SINGLE short English phrase (max 15 words). No lists, no explanation.
 PROMPT;
 
             $messages = [
                 ['role' => 'system', 'content' => trim($systemPrompt)],
-                ['role' => 'user',   'content' => $originalQuery],
+                ['role' => 'user',   'content' => ($organizationContext ? $organizationContext . "\n" : '') . "Visitor query: " . $originalQuery],
             ];
 
             // Use a small fast model for expansion — it is a simple synonym/phrase task.
@@ -2026,13 +2083,15 @@ Given conversation history and the latest user message, decide whether the lates
 Rules:
 - Set needs_retrieval=false only when the conversation already contains enough verified information to answer the latest user turn directly.
 - Set needs_retrieval=true when the latest turn introduces a new qualifier, constraint, location, entity, attribute, or scope that is not already answered in the conversation.
+- For a confirmation/certainty follow-up (for example “is that for sure?”, “will it definitely happen?”, “so that means yes?”), set needs_retrieval=false when the prior conversation is enough to state exactly what was verified and what was NOT guaranteed. Do not fetch a new policy merely to answer whether the earlier statement itself contained a guarantee.
 - If needs_retrieval=true, rewritten_query must be a single standalone retrieval query preserving exact entities and qualifiers.
+- A Preferred Contextual Query may be supplied. It was produced by the main query-understanding layer using the same conversation. When it is more explicit than the latest user message, preserve its resolved subject and qualifiers instead of collapsing back to the ambiguous raw message.
 - If needs_retrieval=false, rewritten_query must be an empty string.
 - reasoning must be one short sentence.
 - Return JSON only with keys: needs_retrieval, rewritten_query, reasoning.
 PROMPT;
 
-        $userPrompt = "Conversation History:\n{$historyText}\n\nLatest User Message:\n{$latestUserMessage}\n\nReturn JSON only.";
+        $userPrompt = "Conversation History:\n{$historyText}\n\nLatest User Message:\n{$latestUserMessage}\n\nPreferred Contextual Query:\n{$fallbackQuery}\n\nReturn JSON only.";
 
         try {
             $rewriteModel = $this->getFollowUpRewriteModel();
@@ -2071,6 +2130,11 @@ PROMPT;
                     $rewrittenQuery !== '' ? $rewrittenQuery : $fallbackQuery,
                     $fallbackQuery
                 );
+                $rewrittenQuery = $this->preserveContextualFollowUpQuery(
+                    $latestUserMessage,
+                    $fallbackQuery,
+                    $rewrittenQuery
+                );
             } else {
                 $rewrittenQuery = '';
             }
@@ -2101,6 +2165,41 @@ PROMPT;
                 'reasoning' => 'Planner failed, so retrieval fallback was used.',
             ];
         }
+    }
+
+    /**
+     * Do not let the secondary follow-up planner discard a resolved subject that
+     * the primary query-understanding layer already recovered from conversation.
+     */
+    private function preserveContextualFollowUpQuery(
+        string $latestUserMessage,
+        string $fallbackQuery,
+        string $plannerQuery
+    ): string {
+        $latest = trim($latestUserMessage);
+        $fallback = trim($fallbackQuery);
+        $planner = trim($plannerQuery);
+
+        if ($fallback === '' || strcasecmp($fallback, $latest) === 0) {
+            return $planner !== '' ? $planner : $fallback;
+        }
+
+        $normalize = static function (string $value): string {
+            $value = mb_strtolower(trim($value));
+            $value = preg_replace('/[^\p{L}\p{N}]+/u', ' ', $value) ?? $value;
+            return trim((string) preg_replace('/\s+/', ' ', $value));
+        };
+
+        $latestNormalized = $normalize($latest);
+        $plannerNormalized = $normalize($planner);
+
+        // The failure mode we want to prevent: the planner says retrieval is
+        // needed but simply echoes the ambiguous latest turn, losing the subject.
+        if ($planner === '' || ($latestNormalized !== '' && $plannerNormalized === $latestNormalized)) {
+            return $fallback;
+        }
+
+        return $planner;
     }
 
     /**
@@ -2419,6 +2518,144 @@ PROMPT;
         }
     }
 
+    private function openAiResponseStateKey(?int $organizationId, ?string $sessionId): ?string
+    {
+        $sessionId = trim((string) $sessionId);
+        if (!$organizationId || $sessionId === '') {
+            return null;
+        }
+
+        return "openai_widget_response_state:{$organizationId}:{$sessionId}";
+    }
+
+    private function openAiVisitorResponseStateKey(?int $organizationId, ?string $visitorContinuityKey): ?string
+    {
+        $visitorContinuityKey = strtolower(trim((string) $visitorContinuityKey));
+        if (!$organizationId || $visitorContinuityKey === '' || !preg_match('/^[a-f0-9]{64}$/', $visitorContinuityKey)) {
+            return null;
+        }
+
+        return "openai_widget_visitor_state:{$organizationId}:{$visitorContinuityKey}";
+    }
+
+    public function getOpenAiResponseStateId(
+        ?int $organizationId,
+        ?string $sessionId,
+        ?string $visitorContinuityKey = null
+    ): ?string {
+        $sessionKey = $this->openAiResponseStateKey($organizationId, $sessionId);
+        $visitorKey = $this->openAiVisitorResponseStateKey($organizationId, $visitorContinuityKey);
+
+        try {
+            $store = \Illuminate\Support\Facades\Cache::store('redis');
+            if ($sessionKey !== null) {
+                $value = $store->get($sessionKey);
+                if (is_string($value) && trim($value) !== '') {
+                    return trim($value);
+                }
+            }
+            if ($visitorKey !== null) {
+                $value = $store->get($visitorKey);
+                if (is_string($value) && trim($value) !== '') {
+                    return trim($value);
+                }
+            }
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return null;
+    }
+
+    private function putOpenAiResponseStateId(
+        ?int $organizationId,
+        ?string $sessionId,
+        string $responseId,
+        ?string $visitorContinuityKey = null
+    ): void {
+        $sessionKey = $this->openAiResponseStateKey($organizationId, $sessionId);
+        $visitorKey = $this->openAiVisitorResponseStateKey($organizationId, $visitorContinuityKey);
+        $responseId = trim($responseId);
+        if ($responseId === '' || ($sessionKey === null && $visitorKey === null)) {
+            return;
+        }
+
+        try {
+            $store = \Illuminate\Support\Facades\Cache::store('redis');
+            $expiresAt = now()->addMinutes(30);
+            if ($sessionKey !== null) {
+                $store->put($sessionKey, $responseId, $expiresAt);
+            }
+            if ($visitorKey !== null) {
+                $store->put($visitorKey, $responseId, $expiresAt);
+            }
+        } catch (\Throwable $e) {
+            Log::debug('Unable to persist OpenAI response state', ['error' => $e->getMessage()]);
+        }
+    }
+
+    private function createOpenAiResponse(array $payload, string $apiKey): array
+    {
+        $response = Http::withToken($apiKey)
+            ->acceptJson()
+            ->asJson()
+            ->connectTimeout(8)
+            ->timeout(90)
+            ->post('https://api.openai.com/v1/responses', $payload);
+
+        if (!$response->successful()) {
+            throw new \RuntimeException('OpenAI Responses API failed (' . $response->status() . '): ' . mb_substr($response->body(), 0, 1000));
+        }
+
+        $json = $response->json();
+        if (!is_array($json)) {
+            throw new \RuntimeException('OpenAI Responses API returned invalid JSON.');
+        }
+
+        return $json;
+    }
+
+    private function extractOpenAiResponseText(array $response): string
+    {
+        if (isset($response['output_text']) && is_string($response['output_text'])) {
+            return trim($response['output_text']);
+        }
+
+        $parts = [];
+        foreach (($response['output'] ?? []) as $item) {
+            if (!is_array($item) || ($item['type'] ?? null) !== 'message') {
+                continue;
+            }
+            foreach (($item['content'] ?? []) as $content) {
+                if (!is_array($content)) {
+                    continue;
+                }
+                if (($content['type'] ?? null) === 'output_text' && isset($content['text'])) {
+                    $parts[] = (string) $content['text'];
+                }
+            }
+        }
+
+        return trim(implode("\n", $parts));
+    }
+
+    private function normalizeResponsesUsage(array $usage): array
+    {
+        $input = (int) ($usage['input_tokens'] ?? 0);
+        $output = (int) ($usage['output_tokens'] ?? 0);
+        return [
+            'prompt_tokens' => $input,
+            'completion_tokens' => $output,
+            'total_tokens' => (int) ($usage['total_tokens'] ?? ($input + $output)),
+            'prompt_tokens_details' => [
+                'cached_tokens' => (int) data_get($usage, 'input_tokens_details.cached_tokens', 0),
+            ],
+            'completion_tokens_details' => [
+                'reasoning_tokens' => (int) data_get($usage, 'output_tokens_details.reasoning_tokens', 0),
+            ],
+        ];
+    }
+
     /**
      * OpenAI chat completion
      */
@@ -2455,6 +2692,116 @@ PROMPT;
             
             if (!$apiKey) {
                 $apiKey = config('services.openai.api_key');
+            }
+
+            $useResponsesState = (bool) ($options['use_responses_state'] ?? false);
+            if ($useResponsesState && $apiKey && $sessionId && $organizationId) {
+                $systemPrompt = '';
+                $currentUser = '';
+                foreach ((array) $messages as $messageItem) {
+                    $role = strtolower(trim((string) ($messageItem['role'] ?? '')));
+                    $content = trim((string) ($messageItem['content'] ?? ''));
+                    if ($role === 'system' && $systemPrompt === '') {
+                        $systemPrompt = $content;
+                    } elseif ($role === 'user' && $content !== '') {
+                        $currentUser = $content;
+                    }
+                }
+
+                $previousResponseId = trim((string) ($options['previous_response_id'] ?? ''));
+                if ($previousResponseId === '') {
+                    $previousResponseId = (string) ($this->getOpenAiResponseStateId((int) $organizationId, $sessionId, $options['visitor_continuity_key'] ?? null) ?? '');
+                }
+
+                $input = [];
+                $stateContext = trim((string) ($options['state_context'] ?? ''));
+                if ($stateContext !== '') {
+                    $input[] = [
+                        'role' => 'developer',
+                        'content' => [[
+                            'type' => 'input_text',
+                            'text' => "VERIFIED CONTEXT FOR THIS TURN:\n" . mb_substr($stateContext, 0, 16000),
+                        ]],
+                    ];
+                }
+                $userInputText = $currentUser !== '' ? $currentUser : 'Continue.';
+                if ((($options['response_format']['type'] ?? null) === 'json_object')) {
+                    $userInputText = "Return JSON only.\n" . $userInputText;
+                }
+                $input[] = [
+                    'role' => 'user',
+                    'content' => [[
+                        'type' => 'input_text',
+                        'text' => $userInputText,
+                    ]],
+                ];
+
+                $responsesPayload = [
+                    'model' => $model,
+                    'instructions' => $systemPrompt,
+                    'input' => $input,
+                    'store' => true,
+                    'max_output_tokens' => max(64, min($this->configuredMaxCompletionTokens(), (int) ($options['max_completion_tokens'] ?? $options['max_tokens'] ?? 500))),
+                ];
+                if ($previousResponseId !== '') {
+                    $responsesPayload['previous_response_id'] = $previousResponseId;
+                }
+                $reasoningEffort = strtolower(trim((string) ($options['reasoning_effort'] ?? '')));
+                if ($reasoningEffort !== '' && $this->isReasoningModel($model)) {
+                    $responsesPayload['reasoning'] = ['effort' => $reasoningEffort];
+                }
+                if (is_array($options['response_format'] ?? null)) {
+                    $formatType = $options['response_format']['type'] ?? null;
+                    if ($formatType === 'json_object') {
+                        $responsesPayload['text'] = ['format' => ['type' => 'json_object']];
+                    }
+                }
+
+                $responseJson = $this->createOpenAiResponse($responsesPayload, $apiKey);
+                $content = $this->extractOpenAiResponseText($responseJson);
+                if ($content === '') {
+                    throw new \RuntimeException('OpenAI Responses API returned no visible text.');
+                }
+                $usage = $this->normalizeResponsesUsage(is_array($responseJson['usage'] ?? null) ? $responseJson['usage'] : []);
+                $responseId = trim((string) ($responseJson['id'] ?? ''));
+                if (($options['persist_response_state'] ?? true) && $responseId !== '') {
+                    $this->putOpenAiResponseStateId((int) $organizationId, $sessionId, $responseId, $options['visitor_continuity_key'] ?? null);
+                }
+
+                $response = [
+                    'message' => ['role' => 'assistant', 'content' => $content],
+                    'usage' => $usage,
+                    'response_id' => $responseId,
+                    'previous_response_id' => $previousResponseId !== '' ? $previousResponseId : null,
+                    'api' => 'responses',
+                ];
+
+                if ($organizationId && !$this->shouldSkipTokenUsage($sessionId, $skipTokenUsage)) {
+                    $usageData = $this->buildTokenUsageData((array) $messages, $content, $model, $usage);
+                    $this->logTokenUsage(
+                        $userId,
+                        $organizationId,
+                        'openai_responses_chat',
+                        $usageData['tokens_used'],
+                        "OpenAI {$model} responses chat",
+                        $usageData['input_tokens'],
+                        $usageData['output_tokens'],
+                        $sessionId,
+                        $usageData
+                    );
+                }
+
+                Log::info('OpenAI Responses API chat completed', [
+                    'organization_id' => $organizationId,
+                    'session_id' => $sessionId,
+                    'response_id' => $responseId,
+                    'previous_response_id' => $previousResponseId !== '' ? $previousResponseId : null,
+                    'input_tokens' => $usage['prompt_tokens'] ?? 0,
+                    'cached_tokens' => data_get($usage, 'prompt_tokens_details.cached_tokens', 0),
+                    'output_tokens' => $usage['completion_tokens'] ?? 0,
+                ]);
+
+                return $response;
             }
             
             $client = OpenAI::client($apiKey);
@@ -2631,6 +2978,11 @@ PROMPT;
                 'has_shopify' => $hasShopify,
                 'website' => $organization?->website,
                 'industry' => $settings['industry'] ?? null,
+                // Give intent classification the organization's actual domain and services.
+                // This is descriptive context, not a new routing rule.
+                'organization_description' => $organization
+                    ? mb_substr(trim(strip_tags((string) ($organization->description ?? ''))), 0, 900)
+                    : null,
             ];
 
             $conversationHistory = [];
@@ -2651,13 +3003,32 @@ Analyze the latest user query in light of the recent conversation and produce:
 - confidence: number from 0 to 1
 - is_follow_up: boolean; true when the latest query depends on an earlier turn for its subject, entity, scope, or meaning
 - rewritten_query: one standalone retrieval/action query that resolves follow-up references and preserves every explicit request, entity, qualifier, and topic from the latest query
+- conversation_answerability: one of sufficient, insufficient, not_applicable
+- needs_retrieval: boolean. For a follow-up, false only when the recent conversation already contains enough information to answer the current turn without looking up any new organization fact.
+- missing_facts: array of short factual gaps that require retrieval; empty when needs_retrieval is false
+- direct_answer: customer-facing answer when conversation_answerability=sufficient and needs_retrieval=false, for either follow-up questions or standalone conversational messages that require no organization facts; otherwise an empty string
+- clarification_needed: boolean; true ONLY when multiple plausible meanings of the latest question remain after considering organization details and recent conversation, and choosing one would materially change the answer/action
+- clarification_question: one concise, visitor-facing question identifying the missing subject or distinction when clarification_needed=true; otherwise empty string
 - entities: object of arrays/strings; use keys like product, color, size, age_group, order_id, campus, position, location, date, email, phone, policy_topic
 - search_targets: ordered subset of shopify_products, shopify_orders, actions, faq, website, organization_data, none
 - route: object with primary_route, signals, requires_product_resolution, policy_only
 
 Routing rules:
+- First resolve meaning using prior turns, the organization's industry/description, and mixed-language expressions. Do not ask again for a subject the visitor already identified.
+- Ask clarification only for genuine ambiguity: e.g. "is it available?" with no identifiable referent, or "can I join?" with materially different possible meanings. If the subject is clear but the answer is not in the knowledge base, set clarification_needed=false and retrieve; missing information is NOT ambiguity.
+- Never trigger clarification solely because a query is short, a spelling differs, intent confidence is low, or search similarity might be poor. Straightforward questions and general questions about an organization's offerings should proceed to retrieval.
+- When clarification_needed=true, set needs_retrieval=false, direct_answer="", and ask just one targeted clarification_question. Avoid vague replies such as "Could you clarify?" and avoid inventing specifics. The next visitor reply should be interpreted together with this question.
 - Use human_handoff when the user asks to escalate or speak with a human/agent. Set search_targets to ["none"], requires_product_resolution to false, and is_follow_up to false. This takes priority over prior product/order context. Questions about escalation policies and negated handoff requests are not handoff commands.
 - Use recent conversation to resolve elliptical questions such as "what are the criteria?", "how much?", "what about shipping?", "is that all?", and "how do I do that?".
+- For follow-ups, decide retrieval semantically, not by keywords. Set conversation_answerability=sufficient and needs_retrieval=false when the current turn only asks to confirm, clarify, compare, restate, continue, or reason about information already present in recent conversation and no new organization-specific fact is required.
+- Avoid repeating an earlier assistant answer. When the visitor merely specifies or narrows a previously discussed category (e.g. they now specify a particular role after asking about employment, or a product size after hearing ordering instructions), acknowledge the NEW qualifier and provide just the incremental next step. If the preceding answer already supplied a valid link, contact, steps, or requirements, refer to those as 'shared above' rather than listing them again. If no new organization fact is required, set conversation_answerability=sufficient, needs_retrieval=false, and use direct_answer for this concise incremental reply. Never invent vacancies, availability, prices, or eligibility from the qualifier.
+- Distinguish a NEW factual question from a mere qualifier: if the user now asks whether a specific opening exists, whether they are eligible, or for a new price or condition not previously verified, retrieve instead. If the latest turn explicitly requests a repeated link, contact, or instructions, provide them again.
+- Set conversation_answerability=insufficient and needs_retrieval=true when the current turn introduces a factual gap not answered by recent conversation, such as a new policy, eligibility rule, timeline, price, availability, location, product attribute, requirement, or other organization-specific detail. List those gaps in missing_facts.
+- A user's own stated facts may be used to understand their situation, but do not treat an unsupported assistant claim as newly verified policy. If answering would require trusting an earlier assistant claim that is not supported by the conversation's grounded information, retrieve.
+- For a confirmation/certainty turn such as "is that for sure?", do not retrieve merely to determine what the previous answer did or did not guarantee. If the prior conversation is sufficient to state the limit of what was established, set needs_retrieval=false.
+- When needs_retrieval=false for an answerable follow-up or a standalone conversational message, also write direct_answer. It must directly answer the user from information already established in the conversation state. Do not invent a new policy, price, timeline, guarantee, availability claim, contact detail, or other organization fact. Do not mention retrieval, context, memory, tools, or internal reasoning. Keep it concise and natural.
+- When needs_retrieval=true, direct_answer must be an empty string.
+- For standalone non-follow-up conversational messages (social greetings, asking how the assistant is doing, thanking, pleasantries, simple chat), set conversation_answerability=sufficient, needs_retrieval=false, search_targets=["none"], and provide a concise natural direct_answer. Never pretend to know organization-specific facts. For standalone questions needing organization facts, use conversation_answerability=not_applicable and needs_retrieval=true. Do not mistake requests about a business, its policies, products, services, pricing, availability or contacts for pleasantries.
 - A follow-up rewritten_query must name the prior subject explicitly. Do not return a vague phrase that still depends on conversation history.
 - Never collapse a multi-part request into only one topic. For example, a request about selling and shipping must preserve both selling and shipping.
 - Shopify product/order targets are recommended only when the organization has Shopify and the user asks about products, availability, price, variants, add to cart, or orders.
@@ -2676,6 +3047,115 @@ PROMPT;
                     'organization' => array_filter($orgHints, static fn ($value) => $value !== null && $value !== ''),
                 ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)],
             ];
+
+            $useResponseState = $organization?->id && trim((string) $sessionId) !== ''
+                && (bool) ($options['use_responses_state'] ?? true);
+
+            if ($useResponseState) {
+                $previousResponseId = $this->getOpenAiResponseStateId((int) $organization->id, $sessionId, $options['visitor_continuity_key'] ?? null);
+                $understandingInput = [
+                    'latest_query' => $query,
+                    'organization' => array_filter($orgHints, static fn ($value) => $value !== null && $value !== ''),
+                ];
+                if ($previousResponseId === null) {
+                    // Cold-start/mid-session deployment fallback only. Once a final Responses API
+                    // turn exists, previous_response_id becomes the authoritative conversation state.
+                    $understandingInput['recent_conversation'] = $conversationHistory;
+                } elseif ($conversationHistory !== []) {
+                    // Explicit clarification replies are stored as conversation turns but do not
+                    // advance the Responses state ID. Send their immediate context so a short
+                    // reply such as "admissions" resolves the visitor's original question.
+                    $lastHistoryMessage = end($conversationHistory);
+                    if (($lastHistoryMessage['role'] ?? '') === 'assistant'
+                        && str_contains((string) ($lastHistoryMessage['content'] ?? ''), '?')) {
+                        $understandingInput['recent_clarification_context'] = array_slice($conversationHistory, -2);
+                    }
+                }
+
+                $responsePayload = [
+                    'model' => $model,
+                    'instructions' => $systemPrompt,
+                    'input' => [[
+                        'role' => 'user',
+                        'content' => [[
+                            'type' => 'input_text',
+                            'text' => "Return JSON only.\n" . json_encode($understandingInput, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+                        ]],
+                    ]],
+                    'store' => true,
+                    'max_output_tokens' => max(256, (int) ($options['max_completion_tokens']
+                        ?? config('openai.query_understanding_max_completion_tokens', 800))),
+                    'text' => ['format' => ['type' => 'json_object']],
+                ];
+                if ($previousResponseId !== null) {
+                    $responsePayload['previous_response_id'] = $previousResponseId;
+                }
+                $reasoningEffort = strtolower(trim((string) ($options['reasoning_effort']
+                    ?? config('openai.query_understanding_reasoning_effort', 'low'))));
+                if ($reasoningEffort !== '' && $this->isReasoningModel($model)) {
+                    $responsePayload['reasoning'] = ['effort' => $reasoningEffort];
+                }
+
+                try {
+                    $responseJson = $this->createOpenAiResponse($responsePayload, $apiKey);
+                    $content = $this->extractOpenAiResponseText($responseJson);
+                    $decoded = json_decode($content, true);
+                    if (!is_array($decoded)) {
+                        throw new \RuntimeException('Stateful query understanding returned invalid JSON.');
+                    }
+
+                    $analysis = $this->normalizeQueryUnderstandingResult($decoded, $query, $hasShopify);
+                    $analysis['_response_id'] = trim((string) ($responseJson['id'] ?? ''));
+                    $analysis['_previous_response_id'] = $previousResponseId;
+                    $analysis['_stateful_responses_api'] = true;
+                    $analysis['_usage'] = $this->normalizeResponsesUsage(is_array($responseJson['usage'] ?? null) ? $responseJson['usage'] : []);
+                    if (($analysis['needs_retrieval'] ?? true) === false
+                        && ($analysis['conversation_answerability'] ?? null) === 'sufficient'
+                        && trim((string) ($analysis['direct_answer'] ?? '')) !== ''
+                        && $analysis['_response_id'] !== '') {
+                        $this->putOpenAiResponseStateId(
+                            (int) $organization->id,
+                            $sessionId,
+                            $analysis['_response_id'],
+                            $options['visitor_continuity_key'] ?? null
+                        );
+                    }
+                    $usage = $analysis['_usage'];
+
+                    if ($organization?->id && !$this->shouldSkipTokenUsage($sessionId)) {
+                        $usageData = $this->buildTokenUsageData($messages, $content, $model, $usage);
+                        $this->logTokenUsage(
+                            null,
+                            $organization->id,
+                            'openai_query_understanding_responses',
+                            $usageData['tokens_used'],
+                            'OpenAI stateful query understanding: ' . substr($query, 0, 180),
+                            $usageData['input_tokens'],
+                            $usageData['output_tokens'],
+                            $sessionId,
+                            $usageData
+                        );
+                    }
+
+                    Log::info('OpenAI stateful query understanding completed', [
+                        'organization_id' => $organization?->id,
+                        'model' => $model,
+                        'response_id' => $analysis['_response_id'],
+                        'previous_response_id' => $previousResponseId,
+                        'intent' => $analysis['intent'] ?? null,
+                        'needs_retrieval' => $analysis['needs_retrieval'] ?? null,
+                        'conversation_answerability' => $analysis['conversation_answerability'] ?? null,
+                    ]);
+
+                    return $analysis;
+                } catch (\Throwable $statefulException) {
+                    Log::warning('Stateful Responses query understanding failed; falling back to Chat Completions', [
+                        'organization_id' => $organization?->id,
+                        'model' => $model,
+                        'error' => $statefulException->getMessage(),
+                    ]);
+                }
+            }
 
             $client = OpenAI::client($apiKey);
             $modelsToTry = array_values(array_unique(array_filter([
@@ -2827,7 +3307,11 @@ Rules:
 - Compare meaning, not shared words. A request to pay an invoice is not a product search, even if a store catalog contains prices.
 - The answer must address the requested task, entity, and qualifiers. Listing nearby products, generic contact details, or unrelated FAQs is not relevant.
 - Never approve an answer merely because it repeats words from the question.
-- For repair, write a concise customer-facing corrected_response using ONLY VERIFIED_CONTEXT. Do not invent facts, links, contacts, steps, policies, prices, or availability.
+- For repair, make the SMALLEST necessary changes to the proposed answer. Preserve its relevant explanation, empathy, customer-service tone, useful next steps, and formatting. Do not replace a helpful answer with a bare status report or a list of contacts merely because one factual detail is wrong.
+- When contact information, prices, order details, or URLs are incorrect, replace only those specific details using VERIFIED_CONTEXT, or omit the unsupported detail. Keep the remainder of the answer intact unless independently unsafe or unsupported.
+- Assess whether the response addresses the customer's underlying concern, not just the literal lookup request. For complaints about delayed, missing, or undelivered orders, explain the verified status clearly, acknowledge the concern, and offer an appropriate support follow-up based on available capabilities.
+- Never claim an escalation, ticket, investigation, notification, refund, or follow-up has ALREADY been performed unless VERIFIED_CONTEXT confirms that action occurred. When no action capability is verified, offer to refer the concern to support or direct the customer to a verified contact; do not promise a specific update time.
+- For repair, use ONLY VERIFIED_CONTEXT for factual claims. Do not invent facts, links, contacts, steps, policies, prices, or availability.
 - For pass, corrected_response must be an empty string.
 - For reject, corrected_response must be an empty string; the application will use its safe fallback.
 - reason must be a short audit label or sentence, not chain-of-thought.
@@ -2945,11 +3429,52 @@ PROMPT;
         $entities = is_array($decoded['entities'] ?? null) ? $decoded['entities'] : [];
         $route = is_array($decoded['route'] ?? null) ? $decoded['route'] : [];
 
+        $isFollowUp = (bool) ($decoded['is_follow_up'] ?? ($intent === 'follow_up'));
+        $answerability = strtolower(trim((string) ($decoded['conversation_answerability'] ?? '')));
+        if (!in_array($answerability, ['sufficient', 'insufficient', 'not_applicable'], true)) {
+            $answerability = $isFollowUp ? 'insufficient' : 'not_applicable';
+        }
+        $needsRetrieval = array_key_exists('needs_retrieval', $decoded)
+            ? (bool) $decoded['needs_retrieval']
+            : null;
+        if (!$isFollowUp && $needsRetrieval === false && $answerability !== 'sufficient' && !in_array($intent, ['human_handoff', 'contact', 'callback_request'], true)) {
+            $needsRetrieval = true;
+            $answerability = 'not_applicable';
+        }
+        if ($isFollowUp && $needsRetrieval === false && $answerability !== 'sufficient') {
+            $needsRetrieval = true;
+            $answerability = 'insufficient';
+        }
+        $missingFacts = is_array($decoded['missing_facts'] ?? null)
+            ? array_values(array_filter(array_map(static fn ($v) => trim((string) $v), $decoded['missing_facts']), static fn ($v) => $v !== ''))
+            : [];
+        $directAnswer = trim((string) ($decoded['direct_answer'] ?? ''));
+        if ($needsRetrieval !== false || $answerability !== 'sufficient') {
+            $directAnswer = '';
+        }
+        $clarificationQuestion = trim((string) ($decoded['clarification_question'] ?? ''));
+        $clarificationNeeded = ($decoded['clarification_needed'] ?? false) === true
+            && $clarificationQuestion !== ''
+            && mb_strlen($clarificationQuestion) <= 350
+            && $intent !== 'human_handoff';
+        if ($clarificationNeeded) {
+            $needsRetrieval = false;
+            $directAnswer = '';
+            $missingFacts = [];
+            $answerability = 'not_applicable';
+        }
+
         return [
             'intent' => $intent,
             'confidence' => max(0.0, min(1.0, (float) ($decoded['confidence'] ?? 0.0))),
-            'is_follow_up' => (bool) ($decoded['is_follow_up'] ?? ($intent === 'follow_up')),
+            'is_follow_up' => $isFollowUp,
             'rewritten_query' => trim((string) ($decoded['rewritten_query'] ?? $fallbackQuery)) ?: $fallbackQuery,
+            'conversation_answerability' => $answerability,
+            'needs_retrieval' => $needsRetrieval,
+            'missing_facts' => array_slice($missingFacts, 0, 8),
+            'direct_answer' => $directAnswer,
+            'clarification_needed' => $clarificationNeeded,
+            'clarification_question' => $clarificationNeeded ? $clarificationQuestion : '',
             'entities' => $entities,
             'search_targets' => $targets,
             'route' => [

@@ -32,6 +32,7 @@
   </style>
   <!-- Livewire Styles -->
   @livewireStyles
+@vite('resources/js/agent-realtime.js')
 </head>
 <body class="hold-transition sidebar-mini">
 <div class="wrapper">
@@ -189,6 +190,12 @@
             <a href="{{ route('admin.chat-history') }}" class="nav-link {{ request()->routeIs('admin.chat-history') ? 'active' : '' }}">
               <i class="nav-icon fas fa-history"></i>
               <p>Chat History</p>
+            </a>
+          </li>
+          <li class="nav-item">
+            <a href="{{ route('admin.ai-quality') }}" class="nav-link {{ request()->routeIs('admin.ai-quality') ? 'active' : '' }}">
+              <i class="nav-icon fas fa-clipboard-check"></i>
+              <p>AI Quality Review</p>
             </a>
           </li>
           <li class="nav-item">

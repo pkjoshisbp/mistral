@@ -88,3 +88,37 @@ Route::prefix('mobile-assistant')->group(function () {
         Route::delete('/items/{id}', [MobilePersonalAssistantController::class, 'deleteItem']);
     });
 });
+
+// Versioned partner administration interface: server-to-server bearer token required.
+Route::prefix('v1/partner/{slug}')->middleware('throttle:60,1')->group(function () {
+    Route::get('/overview', [\App\Http\Controllers\Api\PartnerPanelController::class, 'overview']);
+    Route::get('/conversations', [\App\Http\Controllers\Api\PartnerPanelController::class, 'conversations']);
+    Route::get('/conversations/{id}/messages', [\App\Http\Controllers\Api\PartnerPanelController::class, 'messages']);
+    Route::get('/faqs', [\App\Http\Controllers\Api\PartnerPanelController::class, 'faqs']);
+    Route::get('/settings', [\App\Http\Controllers\Api\PartnerPanelController::class, 'settings']);
+});
+
+Route::prefix('v1/partner/{slug}')->middleware('throttle:30,1')->group(function () {
+    Route::post('/conversations/{id}/{action}', [\App\Http\Controllers\Api\PartnerPanelController::class, 'conversationAction']);
+    Route::post('/faqs', [\App\Http\Controllers\Api\PartnerPanelController::class, 'saveFaq']);
+    Route::put('/faqs/{id}', [\App\Http\Controllers\Api\PartnerPanelController::class, 'saveFaq']);
+    Route::delete('/faqs/{id}', [\App\Http\Controllers\Api\PartnerPanelController::class, 'deleteFaq']);
+    Route::put('/settings', [\App\Http\Controllers\Api\PartnerPanelController::class, 'updateSettings']);
+});
+
+// Companion app uses per-device, user-scoped Sanctum tokens, never organization API keys.
+Route::prefix('v1/companion')->group(function () {
+    Route::post('/login', [\App\Http\Controllers\Api\CompanionController::class, 'login'])->middleware('throttle:8,1');
+    Route::middleware('auth:sanctum')->group(function () {
+        Route::get('/me', [\App\Http\Controllers\Api\CompanionController::class, 'me']);
+        Route::post('/logout', [\App\Http\Controllers\Api\CompanionController::class, 'logout']);
+        Route::get('/organizations/{orgId}/overview', [\App\Http\Controllers\Api\CompanionController::class, 'overview']);
+        Route::get('/organizations/{orgId}/faqs', [\App\Http\Controllers\Api\CompanionController::class, 'faqs']);
+        Route::post('/organizations/{orgId}/faqs', [\App\Http\Controllers\Api\CompanionController::class, 'saveFaq']);
+        Route::put('/organizations/{orgId}/faqs/{id}', [\App\Http\Controllers\Api\CompanionController::class, 'saveFaq']);
+        Route::get('/organizations/{orgId}/settings', [\App\Http\Controllers\Api\CompanionController::class, 'settings']);
+        Route::get('/organizations/{orgId}/conversations', [\App\Http\Controllers\Api\CompanionController::class, 'conversations']);
+        Route::get('/organizations/{orgId}/conversations/{id}', [\App\Http\Controllers\Api\CompanionController::class, 'messages']);
+        Route::post('/organizations/{orgId}/conversations/{id}/{action}', [\App\Http\Controllers\Api\CompanionController::class, 'action']);
+    });
+});

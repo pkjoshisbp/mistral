@@ -29,6 +29,7 @@
   </style>
   <!-- Livewire Styles -->
   @livewireStyles
+@vite('resources/js/agent-realtime.js')
 </head>
 <body class="hold-transition sidebar-mini">
 <div class="wrapper">

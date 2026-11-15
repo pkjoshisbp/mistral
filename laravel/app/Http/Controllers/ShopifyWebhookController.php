@@ -18,7 +18,7 @@ class ShopifyWebhookController extends Controller
     {
         // DETAILED LOGGING FOR SHOPIFY AUTOMATED TESTS
         Log::info('=== SHOPIFY WEBHOOK REQUEST RECEIVED ===', [
-            'url' => $request->fullUrl(),
+            'path' => $request->path(),
             'method' => $request->method(),
             'ip' => $request->ip(),
             'user_agent' => $request->userAgent(),
@@ -39,7 +39,6 @@ class ShopifyWebhookController extends Controller
                 'topic' => $request->header('X-Shopify-Topic'),
                 'shop' => $request->header('X-Shopify-Shop-Domain'),
                 'hmac_header' => $request->header('X-Shopify-Hmac-Sha256') ? 'present' : 'MISSING',
-                'body_preview' => substr($request->getContent(), 0, 200),
                 'secret_configured' => config('services.shopify.secret') ? 'yes' : 'NO - CHECK .ENV'
             ]);
             return response('Unauthorized', 401);
@@ -363,8 +362,8 @@ class ShopifyWebhookController extends Controller
         
         if (!$hmac) {
             Log::warning('❌ HMAC VERIFICATION FAILED: Missing X-Shopify-Hmac-Sha256 header', [
-                'all_headers' => $request->headers->all(),
-                'url' => $request->fullUrl()
+                'topic' => $request->header('X-Shopify-Topic'),
+                'path' => $request->path()
             ]);
             return false;
         }
@@ -388,10 +387,7 @@ class ShopifyWebhookController extends Controller
         
         if (!$verified) {
             Log::warning('❌ HMAC MISMATCH - Signature verification failed', [
-                'expected_hmac' => substr($calculatedHmac, 0, 30) . '...',
-                'received_hmac' => substr($hmac, 0, 30) . '...',
                 'body_length' => strlen($data),
-                'body_preview' => substr($data, 0, 100),
                 'secret_length' => strlen($secret),
                 'help' => 'Check that SHOPIFY_SECRET matches the App Client Secret in Partner Dashboard'
             ]);

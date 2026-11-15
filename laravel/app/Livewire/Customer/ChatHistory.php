@@ -123,6 +123,11 @@ class ChatHistory extends Component
         $agent = Auth::user();
         $agentName = $agent?->name ?: 'Support Agent';
 
+        if (!app(\App\Services\ConversationOwnershipService::class)->claim($conversation, (int) $agent->id)) {
+            session()->flash('error', 'This conversation is assigned to another agent or is closed.');
+            return;
+        }
+
         $agentMessage = ChatMessage::create([
             'conversation_id' => $conversation->id,
             'sender_type' => 'agent',
@@ -132,15 +137,6 @@ class ChatHistory extends Component
             'metadata' => [
                 'agent_user_id' => $agent?->id,
             ]
-        ]);
-
-        $conversation->update([
-            'status' => 'active',
-            'agent_status' => 'agent_active',
-            'assigned_agent_id' => $conversation->assigned_agent_id ?: $agent?->id,
-            'agent_assigned_at' => $conversation->agent_assigned_at ?: now(),
-            'agent_last_active_at' => now(),
-            'last_activity_at' => now(),
         ]);
 
         $visitorNotificationService = app(\App\Services\AgentReplyVisitorNotificationService::class);

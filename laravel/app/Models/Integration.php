@@ -14,6 +14,9 @@ class Integration extends Model
         'provider',
         'shop',
         'access_token',
+        'refresh_token',
+        'access_token_expires_at',
+        'refresh_token_expires_at',
         'settings',
         'active'
     ];
@@ -21,7 +24,10 @@ class Integration extends Model
     protected $casts = [
         'settings' => 'array',
         'active' => 'boolean',
-        'access_token' => 'encrypted'
+        'access_token' => 'encrypted',
+        'refresh_token' => 'encrypted',
+        'access_token_expires_at' => 'datetime',
+        'refresh_token_expires_at' => 'datetime'
     ];
 
     public function organization()

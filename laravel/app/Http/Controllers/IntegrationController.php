@@ -246,6 +246,14 @@ class IntegrationController extends Controller
     {
         $organization = Organization::findOrFail($org_id);
 
+        // Configuration writes must never be authorized by a public organization ID.
+        // Existing WordPress integrations only read this endpoint, so read access is unchanged.
+        $providedToken = $request->bearerToken() ?: $request->header('X-Api-Token');
+        if (!$organization->api_token || !$providedToken ||
+            !hash_equals((string) $organization->api_token, (string) $providedToken)) {
+            return response()->json(['ok' => false, 'error' => 'Unauthorized'], 401);
+        }
+
         $settings = $organization->settings ?? [];
         
         // Update widget settings
@@ -390,14 +398,14 @@ class IntegrationController extends Controller
             'shop' => $shop,
             'has_code' => !empty($code),
             'has_hmac' => !empty($hmac),
-            'all_params' => $request->all()
+            'parameter_names' => array_keys($request->all())
         ]);
 
         // Verify HMAC instead of session state (more reliable for OAuth redirects)
         if (!$this->verifyShopifyHmac($request)) {
             Log::warning('Shopify OAuth HMAC verification failed', [
                 'shop' => $shop,
-                'provided_hmac' => $hmac
+                'has_hmac' => !empty($hmac)
             ]);
             return response('Invalid request signature', 400);
         }
@@ -410,7 +418,8 @@ class IntegrationController extends Controller
         $tokenResponse = Http::asForm()->post("https://{$shop}/admin/oauth/access_token", [
             'client_id' => config('services.shopify.key'),
             'client_secret' => config('services.shopify.secret'),
-            'code' => $code
+            'code' => $code,
+            'expiring' => '1',
         ]);
 
         if (!$tokenResponse->successful()) {
@@ -422,7 +431,12 @@ class IntegrationController extends Controller
             return response('Failed to get access token', 500);
         }
 
-        $accessToken = $tokenResponse->json()['access_token'];
+        $tokenData = $tokenResponse->json();
+        if (empty($tokenData['refresh_token']) || empty($tokenData['expires_in']) || empty($tokenData['refresh_token_expires_in'])) {
+            Log::error('Shopify OAuth response missing expiring offline token metadata', ['shop' => $shop]);
+            return response('Shopify authorization failed: refresh metadata missing', 500);
+        }
+        $accessToken = $tokenData['access_token'];
         
         Log::info('Shopify access token obtained successfully', [
             'shop' => $shop,
@@ -572,6 +586,9 @@ class IntegrationController extends Controller
             [
                 'shop' => $shop,
                 'access_token' => $accessToken,
+                'refresh_token' => $tokenData['refresh_token'],
+                'access_token_expires_at' => now()->addSeconds((int) $tokenData['expires_in']),
+                'refresh_token_expires_at' => now()->addSeconds((int) $tokenData['refresh_token_expires_in']),
                 'settings' => [], // No widget settings here anymore
                 'active' => true
             ]
@@ -768,6 +785,20 @@ class IntegrationController extends Controller
      */
     public function shopifyWebhook(Request $request)
     {
+        // Legacy endpoint: require the Shopify raw-body HMAC before any mutation.
+        $signature = $request->header('X-Shopify-Hmac-Sha256');
+        $secret = config('services.shopify.secret');
+        if (!$signature || !$secret || !hash_equals(
+            base64_encode(hash_hmac('sha256', $request->getContent(), $secret, true)),
+            $signature
+        )) {
+            Log::warning('Rejected unauthenticated Shopify legacy webhook', [
+                'topic' => $request->header('X-Shopify-Topic'),
+                'shop' => $request->header('X-Shopify-Shop-Domain'),
+            ]);
+            return response('Unauthorized', 401);
+        }
+
         $topic = $request->header('X-Shopify-Topic');
         $shop = $request->header('X-Shopify-Shop-Domain');
         
