@@ -63,7 +63,7 @@
 .ai-chat-message-content, .ai-chat-message-content p, .ai-chat-message-content span, .ai-chat-message-content div, .ai-chat-message-content ul, .ai-chat-message-content ol, .ai-chat-message-content li, .ai-chat-message-content strong, .ai-chat-message-content em, .ai-chat-message-content a, .ai-chat-message-content code, .ai-chat-message-content pre, .ai-chat-message-content blockquote { font-family:inherit !important; font-size:inherit !important; line-height:inherit !important; letter-spacing:inherit !important; color:inherit !important; }
 .ai-chat-message-content strong { font-weight:700 !important; }
 .ai-chat-message-content em { font-style:italic !important; }
-.ai-chat-message-content a { word-break:break-all !important; overflow-wrap:anywhere !important; text-decoration:underline !important; transition:color .2s ease !important; }
+.ai-chat-message-content a { margin-inline:2px !important; word-break:break-all !important; overflow-wrap:anywhere !important; text-decoration:underline !important; transition:color .2s ease !important; }
 .ai-chat-message-bot .ai-chat-message-content a { color:#0b66d6 !important; font-weight:600 !important; }
 .ai-chat-message-bot .ai-chat-message-content a:hover { color:#084ea8 !important; }
 .ai-chat-message-user .ai-chat-message-content a { color:#e8f2ff !important; }

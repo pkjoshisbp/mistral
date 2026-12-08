@@ -624,6 +624,9 @@ Route::get('/admin', function () {
 
 // Admin Routes (for system administrators)
 Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(function () {
+    Route::get('/conversation-v2-pilot', [\App\Http\Controllers\ConversationV2PilotController::class, 'index'])->name('conversation-v2-pilot');
+    Route::post('/conversation-v2-pilot', [\App\Http\Controllers\ConversationV2PilotController::class, 'chat'])->middleware('throttle:12,1')->name('conversation-v2-pilot.chat');
+
     Route::get('/dashboard', function () {
         return view('admin.dashboard');
     })->name('dashboard');
@@ -1143,14 +1146,13 @@ Route::get('/sitemap.xml', function () {
         ['url' => 'blog', 'priority' => '0.9', 'changefreq' => 'daily'],
         ['url' => 'integrations', 'priority' => '0.9', 'changefreq' => 'weekly'],
         ['url' => 'reviews', 'priority' => '0.8', 'changefreq' => 'weekly'],
-        ['url' => 'login', 'priority' => '0.7', 'changefreq' => 'monthly'],
-        ['url' => 'register', 'priority' => '0.7', 'changefreq' => 'monthly'],
         ['url' => 'solutions/education', 'priority' => '0.9', 'changefreq' => 'weekly'],
         ['url' => 'solutions/ecommerce', 'priority' => '0.9', 'changefreq' => 'weekly'],
         ['url' => 'solutions/healthcare', 'priority' => '0.9', 'changefreq' => 'weekly'],
     ];
 
     foreach ($pages as $page) {
+        $pageLanguages = ($page['url'] === 'blog' || str_starts_with($page['url'], 'solutions/')) ? ['en'] : $languages;
         // Add English version
         $url = $page['url'] === '' ? config('app.url') : config('app.url') . '/' . $page['url'];
         
@@ -1158,14 +1160,13 @@ Route::get('/sitemap.xml', function () {
     <url>
         <loc>' . htmlspecialchars($url) . '</loc>
         <changefreq>' . $page['changefreq'] . '</changefreq>
-        <priority>' . $page['priority'] . '</priority>
-        <lastmod>' . now()->toISOString() . '</lastmod>';
+        <priority>' . $page['priority'] . '</priority>';
         
         // Add hreflang alternates for all languages
-        foreach ($languages as $lang) {
+        foreach ($pageLanguages as $lang) {
             $altUrl = $lang === 'en' 
                 ? ($page['url'] === '' ? config('app.url') : config('app.url') . '/' . $page['url'])
-                : config('app.url') . '/' . $lang . '/' . $page['url'];
+                : rtrim(config('app.url') . '/' . $lang . '/' . $page['url'], '/');
             
             $sitemap .= '
         <xhtml:link rel="alternate" hreflang="' . $lang . '" href="' . htmlspecialchars($altUrl) . '" />';
@@ -1180,21 +1181,20 @@ Route::get('/sitemap.xml', function () {
     </url>';
         
         // Add localized versions for non-English languages
-        foreach ($languages as $lang) {
+        foreach ($pageLanguages as $lang) {
             if ($lang !== 'en') {
                 $localizedUrl = $page['url'] === '' 
                     ? config('app.url') . '/' . $lang
-                    : config('app.url') . '/' . $lang . '/' . $page['url'];
+                    : rtrim(config('app.url') . '/' . $lang . '/' . $page['url'], '/');
                 
                 $sitemap .= '
     <url>
         <loc>' . htmlspecialchars($localizedUrl) . '</loc>
         <changefreq>' . $page['changefreq'] . '</changefreq>
-        <priority>' . ($page['priority'] - 0.1) . '</priority>
-        <lastmod>' . now()->toISOString() . '</lastmod>';
+        <priority>' . ($page['priority'] - 0.1) . '</priority>';
                 
                 // Add hreflang alternates
-                foreach ($languages as $altLang) {
+                foreach ($pageLanguages as $altLang) {
                     $altUrl = $altLang === 'en' 
                         ? ($page['url'] === '' ? config('app.url') : config('app.url') . '/' . $page['url'])
                         : ($page['url'] === '' 
@@ -1227,19 +1227,6 @@ Route::get('/sitemap.xml', function () {
         <priority>0.8</priority>
         <lastmod>' . $blog->updated_at->toISOString() . '</lastmod>';
         
-        // Add hreflang alternates for blog posts
-        foreach ($languages as $lang) {
-            $altBlogUrl = $lang === 'en' 
-                ? config('app.url') . '/blog/' . $blog->slug
-                : config('app.url') . '/' . $lang . '/blog/' . $blog->slug;
-            
-            $sitemap .= '
-        <xhtml:link rel="alternate" hreflang="' . $lang . '" href="' . htmlspecialchars($altBlogUrl) . '" />';
-        }
-        
-        $sitemap .= '
-        <xhtml:link rel="alternate" hreflang="x-default" href="' . htmlspecialchars(config('app.url') . '/blog/' . $blog->slug) . '" />';
-        
         if ($blog->featured_image) {
             $sitemap .= '
         <image:image>
@@ -1251,43 +1238,6 @@ Route::get('/sitemap.xml', function () {
         $sitemap .= '
     </url>';
         
-        // Add localized blog posts
-        foreach ($languages as $lang) {
-            if ($lang !== 'en') {
-                $localizedBlogUrl = config('app.url') . '/' . $lang . '/blog/' . $blog->slug;
-                
-                $sitemap .= '
-    <url>
-        <loc>' . htmlspecialchars($localizedBlogUrl) . '</loc>
-        <changefreq>monthly</changefreq>
-        <priority>0.7</priority>
-        <lastmod>' . $blog->updated_at->toISOString() . '</lastmod>';
-                
-                // Add hreflang alternates
-                foreach ($languages as $altLang) {
-                    $altBlogUrl = $altLang === 'en' 
-                        ? config('app.url') . '/blog/' . $blog->slug
-                        : config('app.url') . '/' . $altLang . '/blog/' . $blog->slug;
-                    
-                    $sitemap .= '
-        <xhtml:link rel="alternate" hreflang="' . $altLang . '" href="' . htmlspecialchars($altBlogUrl) . '" />';
-                }
-                
-                $sitemap .= '
-        <xhtml:link rel="alternate" hreflang="x-default" href="' . htmlspecialchars(config('app.url') . '/blog/' . $blog->slug) . '" />';
-                
-                if ($blog->featured_image) {
-                    $sitemap .= '
-        <image:image>
-            <image:loc>' . htmlspecialchars($blog->featured_image) . '</image:loc>
-            <image:title>' . htmlspecialchars($blog->title) . '</image:title>
-        </image:image>';
-                }
-                
-                $sitemap .= '
-    </url>';
-            }
-        }
     }
 
     $sitemap .= '

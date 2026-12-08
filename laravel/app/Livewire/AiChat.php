@@ -267,7 +267,7 @@ $nluUser = [
         // Fetch all keywords from collection for context expansion
         $allKeywords = [];
         $embedStart = microtime(true);
-        $initialEmbedding = $aiService->embed($rewritten, 'nomic-embed-text');
+        $initialEmbedding = $aiService->embed($rewritten);
         $perf['embed_initial_ms'] = (microtime(true) - $embedStart) * 1000;
         $searchStart = microtime(true);
         $searchResults = $aiService->searchQdrant($collectionName, $initialEmbedding, 20);
@@ -291,7 +291,7 @@ $nluUser = [
             $perf['embed_reused'] = true;
         } else {
             $embed2Start = microtime(true);
-            $embedding = $aiService->embed($expandedQuery, 'nomic-embed-text');
+            $embedding = $aiService->embed($expandedQuery);
             $perf['embed_second_ms'] = (microtime(true) - $embed2Start) * 1000;
             $perf['embed_reused'] = false;
         }

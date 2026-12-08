@@ -785,6 +785,9 @@
                 });
             }
             
+            this.setupVoiceInput(input);
+            this.setupComposer(input, sendBtn);
+            window.addEventListener("pagehide", () => this.stopVoice());
             if (sendBtn) {
                 sendBtn.addEventListener('click', () => this.sendMessage());
             }
@@ -829,6 +832,7 @@
                 input.addEventListener('input', () => {
                     input.style.height = 'auto';
                     input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+                    this.updateComposer();
                 });
 
                 // Handle Enter key for sending message
@@ -842,6 +846,7 @@
 
             document.addEventListener('visibilitychange', () => {
                 if (document.hidden) {
+                    this.stopVoice();
                     this.stopAgentPolling();
                 } else if (this.isOpen) {
                     this.startAgentPolling();
@@ -919,6 +924,7 @@
 
                 this.startAgentPolling();
             } else {
+                this.stopVoice();
                 chatWindow.style.setProperty('display', 'none', 'important');
                 chatWindow.style.setProperty('visibility', 'hidden', 'important');
                 widgetEl?.classList.remove('ai-mobile-open');
@@ -957,7 +963,7 @@
 
                 messages.forEach(msg => {
                     this.lastAgentMessageId = Math.max(this.lastAgentMessageId, msg.id || 0);
-                    this.addMessage(msg.message, 'agent', msg.sender_name, msg.id);
+                    this.addMessage(msg.message, 'agent', msg.sender_name, msg.id, msg.sent_at);
                 });
             } catch (e) {
                 console.debug('[AI Widget] Agent polling failed:', e);
@@ -1293,8 +1299,8 @@
                 try {
                     const parsed = new URL(url);
                     // Show host + truncated path (max 40 chars total)
-                    const full2 = parsed.hostname + parsed.pathname + parsed.search;
-                    displayUrl = full2.length > 48 ? full2.slice(0, 45) + '…' : full2;
+                    const full2 = parsed.href;
+                    displayUrl = full2.length > 80 ? full2.slice(0, 77) + '…' : full2;
                 } catch(e) { /* leave as-is */ }
 
                 const linkHtml = isImage
@@ -1355,11 +1361,15 @@
                 processed = processed.replace(`__SAFETAG_${i}__`, safeTagPlaceholders[i]);
             }
 
+            // Separate inline links from adjacent prose without altering URL targets.
+            processed = processed.replace(/([^\s>])(<a\b[^>]*>)/gi, '$1 $2')
+                .replace(/(<\/a>)(?=[\p{L}\p{N}])/gu, '$1 ');
+
             // Preserve line breaks — when block HTML is present, strip formatting
             // whitespace between tags to prevent spurious <br> inside <ul>/<li> etc.
             const hasBlockHtml = safeTagPlaceholders.some(t => /^<(?:p|ul|ol|li|h[1-6]|blockquote|pre)/i.test(t));
             if (hasBlockHtml) {
-                processed = processed.replace(/>\n+/g, '>').replace(/\n+</g, '<').replace(/\n/g, '<br>');
+                processed = processed.replace(/(<\/?(?:p|ul|ol|li|h[1-6]|blockquote|pre)\b[^>]*>)\n+(?=<\/?(?:p|ul|ol|li|h[1-6]|blockquote|pre)\b)/gi, '$1').replace(/\n/g, '<br>');
                 return processed;
             }
 
@@ -1384,7 +1394,7 @@
                 return out.join('\n');
             })(processed);
             if (processed.includes('<ul>')) {
-                processed = processed.replace(/>\n+/g, '>').replace(/\n+</g, '<').replace(/\n/g, '<br>');
+                processed = processed.replace(/(<\/?(?:p|ul|ol|li|h[1-6]|blockquote|pre)\b[^>]*>)\n+(?=<\/?(?:p|ul|ol|li|h[1-6]|blockquote|pre)\b)/gi, '$1').replace(/\n/g, '<br>');
                 return processed;
             }
             return processed.replace(/\n/g, '<br>');
@@ -1513,6 +1523,136 @@
             }
         }
 
+
+        voiceButton(label, path) {
+            const b=document.createElement('button');
+            b.type='button'; b.title=label; b.setAttribute('aria-label',label); b.setAttribute('aria-pressed','false');
+            b.style.cssText='display:inline-flex!important;align-items:center!important;justify-content:center!important;flex:0 0 auto!important;width:36px!important;height:36px!important;border:1px solid #d5dde5!important;border-radius:9px!important;background:#fff!important;color:#344054!important;padding:6px!important;margin:0!important;cursor:pointer!important;box-sizing:border-box!important;';
+            b.innerHTML='<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+path+'</svg>';
+            return b;
+        }
+        voiceState(b,active,label) {
+            if(!b)return;
+            b.title=label;b.setAttribute('aria-label',label);b.setAttribute('aria-pressed',String(active));
+            b.style.setProperty('color',active?'#b42318':'#344054','important');
+            b.style.setProperty('background',active?'#fee4e2':'#fff','important');
+        }
+        speechLanguage(text='') {
+            for(const [re,lang] of [[/[\u0b00-\u0b7f]/,'or-IN'],[/[\u0900-\u097f]/,'hi-IN'],[/[\u0980-\u09ff]/,'bn-IN'],[/[\u0b80-\u0bff]/,'ta-IN'],[/[\u0c00-\u0c7f]/,'te-IN'],[/[\u0600-\u06ff]/,'ar'],[/[\u3040-\u30ff]/,'ja-JP'],[/[\u4e00-\u9fff]/,'zh-CN']]) if(re.test(text))return lang;
+            return navigator.language || 'en-IN';
+        }
+        addVoiceButton(el) {
+            if(this.config.readAloudEnabled===false || !window.speechSynthesis || !window.SpeechSynthesisUtterance || el.querySelector('.ai-chat-read-aloud'))return;
+            const b=this.voiceButton('Read aloud','<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15 9a4 4 0 0 1 0 6m3-9a8 8 0 0 1 0 12"/>');
+            b.className='ai-chat-read-aloud';b.style.setProperty('width','30px','important');b.style.setProperty('height','30px','important');b.style.setProperty('margin-top','4px','important');
+            b.addEventListener('click',()=>this.readResponse(el,b));el.appendChild(b);
+        }
+        autoReadLatest(el=null) {
+            if(!this.isOpen || document.hidden || this.config.autoReadAloud!==true || this.voiceRecognition)return;
+            el=el || document.getElementById(this.ids.messages)?.querySelector('.ai-chat-message-bot:last-child');
+            const b=el?.querySelector('.ai-chat-read-aloud');if(b)this.readResponse(el,b);
+        }
+        stopPlayback() {
+            const old=this.voicePlayback;if(!old)return;
+            this.voicePlayback=null;window.speechSynthesis.cancel();this.voiceState(old.b,false,'Read aloud');
+        }
+        readResponse(el,b) {
+            const same=this.voicePlayback?.b===b;this.stopPlayback();if(same)return;
+            this.stopRecognition();
+            const content=el.querySelector('.ai-chat-message-content');
+            const text=(content?.innerText || content?.textContent || '').trim();if(!text)return;
+            const u=new SpeechSynthesisUtterance(text);u.lang=this.speechLanguage(text);
+            const voices=speechSynthesis.getVoices();
+            const voice=voices.find(v=>v.lang.toLowerCase()===u.lang.toLowerCase()) || voices.find(v=>v.lang.split('-')[0]===u.lang.split('-')[0]);if(voice)u.voice=voice;
+            this.voicePlayback={b,u};this.voiceState(b,true,'Stop reading');
+            const finish=()=>{if(this.voicePlayback?.u!==u)return;this.voicePlayback=null;this.voiceState(b,false,'Read aloud');};
+            u.onend=finish;u.onerror=finish;try{speechSynthesis.speak(u);}catch(_){finish();}
+        }
+
+        setupComposer(input, send) {
+            if (!input || !send) return;
+            const container = input.parentNode;
+            const composer = document.createElement('div');
+            composer.className = 'ai-chat-composer';
+            composer.style.cssText = 'display:flex!important;align-items:flex-end!important;gap:4px!important;width:100%!important;min-width:0!important;box-sizing:border-box!important;border:1px solid #cfd6de!important;border-radius:24px!important;background:#fff!important;padding:4px 5px 4px 10px!important;margin:0!important;';
+            container.insertBefore(composer,input);
+            composer.appendChild(input);
+            if (this.voiceMic) composer.appendChild(this.voiceMic);
+            composer.appendChild(send);
+            const props = {'border':'0','border-radius':'0','box-shadow':'none','background':'transparent','outline':'none','min-width':'0','width':'0','flex':'1 1 0','padding':'9px 5px','min-height':'38px','box-sizing':'border-box'};
+            for (const [key,value] of Object.entries(props)) input.style.setProperty(key,value,'important');
+            send.style.cssText = 'display:none!important;flex:0 0 36px!important;width:36px!important;height:36px!important;border-radius:50%!important;box-shadow:none!important;margin:0!important;padding:0!important;align-items:center!important;justify-content:center!important;';
+            send.setAttribute('aria-label','Send message');
+            send.title='Send message';
+            send.innerHTML='<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-7 7 7-7 7 7"/></svg>';
+            const svg=send.querySelector('svg');
+            svg.style.setProperty('fill','none','important');
+            if (this.voiceMic) {
+                this.voiceMic.style.setProperty('border','0','important');
+                this.voiceMic.style.setProperty('border-radius','50%','important');
+            }
+            input.addEventListener('focus',()=>composer.style.setProperty('border-color',this.config.primaryColor || '#007bff','important'));
+            input.addEventListener('blur',()=>composer.style.setProperty('border-color','#cfd6de','important'));
+            this.composerInput=input;
+            this.composerSend=send;
+            this.updateComposer();
+        }
+
+        updateComposer() {
+            const input=this.composerInput, send=this.composerSend, mic=this.voiceMic;
+            if (!input || !send) return;
+            const hasText=!!input.value.trim();
+            const listening=!!this.voiceRecognition;
+            const busy=!!(input.disabled || this.isSending);
+            // Keep the microphone available as a stop control until dictation ends.
+            const showMic=!!mic && !busy && (listening || !hasText);
+            const showSend=!busy && hasText && !listening;
+            if (mic) mic.style.setProperty('display',showMic?'inline-flex':'none','important');
+            send.style.setProperty('display',showSend?'flex':'none','important');
+        }
+
+        setupVoiceInput(input) {
+            const Recognition=window.SpeechRecognition || window.webkitSpeechRecognition;
+            if(!input || !Recognition || !window.isSecureContext || this.config.microphoneEnabled===false)return;
+            const b=this.voiceButton('Speak your message','<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/>');
+            b.className='ai-chat-microphone';
+            const status=document.createElement('div');status.setAttribute('role','status');status.style.cssText='font-size:12px!important;color:#475467!important;padding:0 12px!important;margin:0!important;background:#fff!important;';
+            input.style.setProperty('min-width','0','important');input.parentNode.insertBefore(b,input.nextSibling);input.parentNode.insertAdjacentElement('afterend',status);
+            this.voiceMic=b;this.voiceStatus=status;
+            b.addEventListener('click',()=>{
+                if(this.voiceRecognition){this.stopRecognition();return;}
+                if(!this.isOpen || input.disabled || this.isSending || !this.leadCaptured)return;
+                this.stopPlayback();
+                let rec;try{rec=new Recognition();}catch(_){status.textContent='Microphone unavailable. Please type your message.';return;}
+                rec.lang=this.speechLanguage();rec.continuous=false;rec.interimResults=true;
+                const initial=input.value.trim();this.voiceRecognition=rec;this.voiceState(b,true,'Stop microphone');this.updateComposer();
+                status.textContent='Listening… Speech may be processed by your browser provider.';
+                rec.onresult=event=>{if(this.voiceRecognition!==rec)return;const parts=[];for(let i=0;i<event.results.length;i++)parts.push(event.results[i][0].transcript);input.value=[initial,parts.join(' ').trim()].filter(Boolean).join(' ');input.dispatchEvent(new Event('input',{bubbles:true}));};
+                rec.onerror=event=>{
+                    if(this.voiceRecognition!==rec)return;
+                    this.stopRecognition();
+                    const errors={
+                        'not-allowed':'Microphone access denied. Allow microphone access in your browser site settings and try again.',
+                        'service-not-allowed':'Your browser has blocked its speech recognition service. Try another browser or type your message.',
+                        'audio-capture':'No microphone is available. Check your device microphone.',
+                        'network':'Speech recognition could not connect. Check your internet connection and try again.',
+                        'no-speech':'No speech detected. Tap the microphone and try again.',
+                        'language-not-supported':'Speech recognition does not support the selected language on this device.'
+                    };
+                    const policy=document.permissionsPolicy || document.featurePolicy;
+                    const blocked=policy && typeof policy.allowsFeature==='function' && !policy.allowsFeature('microphone');
+                    status.textContent=blocked?'This website blocks microphone access through its security policy. Please type your message.':(errors[event.error] || 'Speech recognition unavailable. Please try again or type your message.');
+                };
+                rec.onend=()=>{if(this.voiceRecognition!==rec)return;this.voiceRecognition=null;this.voiceState(b,false,'Speak your message');status.textContent='';this.updateComposer();};
+                try{rec.start();}catch(_){this.stopRecognition();status.textContent='Unable to start microphone. Please type your message.';}
+            });
+        }
+        stopRecognition() {
+            const rec=this.voiceRecognition;this.voiceRecognition=null;if(rec){try{rec.abort();}catch(_){}}
+            this.voiceState(this.voiceMic,false,'Speak your message');if(this.voiceStatus)this.voiceStatus.textContent='';this.updateComposer();
+        }
+        stopVoice(){this.stopRecognition();this.stopPlayback();}
+
         renderMessage(content, sender = 'user', timestamp = null, senderName = null) {
             const messagesContainer = document.getElementById(this.ids.messages);
             if (!messagesContainer) {
@@ -1543,20 +1683,23 @@
                 <div class="ai-chat-message-time" style="margin:4px 0 0 0!important;padding:0!important;display:block!important;">${time}</div>
             `;
             this.applyMessageInlineStyles(messageElement, sender);
+            if (sender === 'bot') this.addVoiceButton(messageElement);
 
             messagesContainer.appendChild(messageElement);
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
         }
 
-        addMessage(content, sender = 'user', senderName = null, messageId = null) {
+        addMessage(content, sender = 'user', senderName = null, messageId = null, sentAt = null) {
             if (sender === 'user') {
                 this.cancelFeedbackPromptTimer();
                 this.removeFeedbackPrompt();
             }
 
-            this.renderMessage(content, sender, null, senderName);
+            const timestamp = sentAt ? new Date(sentAt) : new Date();
+            this.renderMessage(content, sender, timestamp, senderName);
+            if (sender === 'bot') this.autoReadLatest();
 
-            this.messages.push({ content, sender, senderName, messageId, timestamp: new Date() });
+            this.messages.push({ content, sender, senderName, messageId, timestamp });
             // ISSUE 5B FIX: Persist messages after each addition
             this.saveMessages();
 
@@ -1565,7 +1708,7 @@
             }
         }
 
-        addStreamingMessage(fullContent) {
+        addStreamingMessage(fullContent, sentAt = null) {
             const messagesContainer = document.getElementById(this.ids.messages);
             if (!messagesContainer) return;
             this.cancelFeedbackPromptTimer();
@@ -1575,7 +1718,8 @@
 
             const messageElement = document.createElement('div');
             messageElement.className = 'ai-chat-message ai-chat-message-bot';
-            const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            const timestamp = sentAt ? new Date(sentAt) : new Date();
+            const time = timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
             messageElement.innerHTML = `
                 <div class="ai-chat-message-content"></div>
                 <div class="ai-chat-message-time" style="margin:4px 0 0 0!important;padding:0!important;display:block!important;">${time}</div>
@@ -1585,32 +1729,20 @@
             messagesContainer.appendChild(messageElement);
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
 
-            // Type-out effect: append small chunks rapidly for perceived streaming
-            const text = String(fullContent || '');
-            let i = 0;
-            const step = Math.max(2, Math.floor(text.length / 120)); // dynamic chunk size (~120 steps)
-            const interval = 18; // ms per step
+            contentEl.innerHTML = this.linkify(fullContent);
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+            this.addVoiceButton(messageElement);
+            this.autoReadLatest(messageElement);
+            this.scheduleFeedbackPrompt(fullContent, 'bot');
 
-            const tick = () => {
-                const next = text.slice(0, i += step);
-                // Apply full formatting each tick so the animation always looks like
-                // the final rendered output (bold, numbered lists, links, etc.)
-                contentEl.innerHTML = this.linkify(next);
-                messagesContainer.scrollTop = messagesContainer.scrollHeight;
-                if (i < text.length) {
-                    setTimeout(tick, interval);
-                } else {
-                    this.scheduleFeedbackPrompt(fullContent, 'bot');
-                }
-            };
-            tick();
-
-            this.messages.push({ content: fullContent, sender: 'bot', timestamp: new Date() });
+            this.messages.push({ content: fullContent, sender: 'bot', timestamp });
             // ISSUE 5B FIX: Persist messages after bot response
             this.saveMessages();
+            return Promise.resolve();
         }
 
         addTypingIndicator() {
+            this.removeTypingIndicator();
             const messagesContainer = document.getElementById(this.ids.messages);
             if (!messagesContainer) return;
             messagesContainer.style.setProperty('width', '100%', 'important');
@@ -1628,6 +1760,7 @@
                         <span></span>
                         <span></span>
                     </div>
+                    <div role="status" style="font-size:12px;opacity:.8;margin-top:4px;">Preparing your reply...</div>
                 </div>
             `;
 
@@ -2152,6 +2285,7 @@
                     stream.resolve(false);
                 }
             } else {
+                if (stream.botMessageElement) { this.addVoiceButton(stream.botMessageElement); this.autoReadLatest(stream.botMessageElement); }
                 this.messages.push({ content: stream.fullResponse, sender: 'bot', timestamp: new Date() });
                 this.saveMessages();
                 if (stream.resolve) {
@@ -2197,14 +2331,16 @@
         }
 
         async sendMessage(forcedMessage = null) {
+            if (this.isSending) return;
             if (!this.leadCaptured) {
                 this.showLeadForm();
                 return;
             }
-            // Pending fragments can be appended while a reply is being prepared.
+            // Collect fragments only before submitting a request.
             const input = document.getElementById(this.ids.input);
             if (!input) return;
             
+            this.stopRecognition();
             const message = (forcedMessage !== null ? String(forcedMessage) : input.value).trim();
 
             if (!message) return;
@@ -2227,18 +2363,10 @@
             // Add user message
             this.addMessage(message, 'user');
             input.value = '';
+            input.style.height = 'auto';
+            this.updateComposer();
 
-            // Give visitors time to finish short, incomplete multi-part messages.
-            // A complete question goes through immediately; fragments are grouped.
-            const looksComplete = /[?。？！]$/.test(message) || message.length > 140;
-            if (this.isSending) return; // drained after the active reply finishes
-            if (!looksComplete) {
-                this.pendingFragmentTimer = setTimeout(() => {
-                    this.pendingFragmentTimer = null;
-                    this.flushPendingFragments();
-                }, 8000);
-                return;
-            }
+            // Explicit send is a completed turn, even without punctuation.
             return this.flushPendingFragments();
         }
 
@@ -2249,12 +2377,24 @@
                 this.pendingFragmentTimer = null;
             }
             const message = this.pendingFragments.join('\n');
+            const submittedMessage = this.messages[this.messages.length - 1];
+            const userTimeElements = document.getElementById(this.ids.messages)?.querySelectorAll('.ai-chat-message-user .ai-chat-message-time');
+            const submittedTimeElement = userTimeElements?.[userTimeElements.length - 1];
             this.pendingFragments = [];
             this.isSending = true;
             const sendBtn = document.getElementById(this.ids.send);
-            this.addTypingIndicator();
+            const input = document.getElementById(this.ids.input);
+            const originalPlaceholder = input?.placeholder;
+            if (sendBtn) sendBtn.disabled = true;
+            if (input) {
+                input.disabled = true;
+                input.placeholder = "Please wait for the reply...";
+            }
+            this.stopRecognition();
+            this.updateComposer();
 
             try {
+                this.addTypingIndicator();
                 const requestBody = {
                     message: message,
                     session_id: this.sessionId,
@@ -2293,13 +2433,14 @@
                     body: JSON.stringify(requestBody)
                 });
 
-                this.removeTypingIndicator();
+                // Keep the progress indicator until the response body is received.
 
                 // Handle rate limiting
                 if (response.status === 429) {
                     const data = await response.json();
                     const waitTime = data.retry_after || 60;
                     const serverMessage = data.message || data.error || `Please slow down. Please wait ${waitTime} seconds before trying again.`;
+                    this.removeTypingIndicator();
                     this.addMessage(serverMessage, 'bot');
                     return;
                 }
@@ -2309,6 +2450,7 @@
                     try {
                         errorText = await response.text();
                     } catch (readErr) {}
+                    this.removeTypingIndicator();
                     console.error('[AI Chat] Request failed:', { status: response.status, body: errorText });
                     const contactFallback = this.isContactQuery(message) ? this.buildContactResponse() : '';
                     if (contactFallback) {
@@ -2320,11 +2462,20 @@
                 }
 
                 const jsonData = await response.json();
+                if (jsonData.user_sent_at && submittedMessage?.sender === 'user' && submittedMessage.content === message) {
+                    const serverTime = new Date(jsonData.user_sent_at);
+                    if (Number.isFinite(serverTime.getTime())) {
+                        submittedMessage.timestamp = serverTime;
+                        if (submittedTimeElement) submittedTimeElement.textContent = serverTime.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+                        this.saveMessages();
+                    }
+                }
+                this.removeTypingIndicator();
                 const botResponse = jsonData.response || '';
                 const hasContent = botResponse.trim().length > 0;
 
                 if (hasContent) {
-                    this.addStreamingMessage(botResponse);
+                    await this.addStreamingMessage(botResponse, jsonData.assistant_sent_at || jsonData.timestamp || null);
                     if (this.isUnansweredResponse(botResponse)) {
                         this.trackAnalytics('unanswered_question', { message, response: botResponse });
                     }
@@ -2351,8 +2502,14 @@
                     this.addMessage('Sorry, I\'m experiencing technical difficulties. Please try again later.', 'bot');
                 }
             } finally {
+                this.removeTypingIndicator();
                 this.isSending = false;
                 if (sendBtn) sendBtn.disabled = false;
+                if (input) {
+                    input.disabled = false;
+                    input.placeholder = originalPlaceholder ?? "Type your message...";
+                }
+                this.updateComposer();
                 if (this.pendingFragments?.length) {
                     this.pendingFragmentTimer = setTimeout(() => {
                         this.pendingFragmentTimer = null;

@@ -40,8 +40,11 @@ SERVICE_START_TIME = time.time()
 MODEL_WARMED = False
 
 # Config
-DEFAULT_EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")  # Fast dedicated embedding model
-FALLBACK_EMBED_MODEL = os.getenv("FALLBACK_EMBED_MODEL", "llama3.2:1b")  # Fallback if nomic fails
+DEFAULT_EMBED_MODEL = "bge-m3"
+EMBED_DIMENSIONS = 1024
+BGE_COLLECTION_PREFIX = "bge20261207__"
+FALLBACK_EMBED_MODEL = DEFAULT_EMBED_MODEL  # Never mix incompatible embedding spaces
+LEGACY_EXTRACTION_MODEL = "llama3.2:1b"
 VASTAI_ENABLED = os.getenv("VASTAI_ENABLED", "false").lower() == "true"
 DEFAULT_CHAT_MODEL = os.getenv("CHAT_MODEL", "llama3.1:8b" if VASTAI_ENABLED else "llama3.2:3b")
 FALLBACK_CHAT_MODEL = os.getenv("FALLBACK_CHAT_MODEL", "llama3.2:3b")  # Fast local fallback
@@ -2664,21 +2667,24 @@ async def manual_cleanup():
         return {"status": "error", "message": str(e)}
 
 async def _generate_embedding(model: str, text: str, start_time: float):
-    """Single embedding via /api/embeddings — used for real-time chat queries."""
+    """BGE only; bounded retry for transient failures, no cross-model fallback."""
     async with embed_semaphore:
-        embed_url = get_embedding_ollama_url(model)
-        async with httpx.AsyncClient(timeout=EMBED_TIMEOUT_SEC) as client:
-            resp = await client.post(
-                f"{embed_url}/api/embeddings",
-                json={"model": model, "prompt": text, "keep_alive": "1h"}
-            )
-            if resp.status_code != 200:
-                raise HTTPException(status_code=500, detail=f"Ollama API error ({model}): {resp.text}")
-            result = resp.json()
-            if "embedding" not in result:
-                raise HTTPException(status_code=500, detail=f"No embedding field in response ({model})")
-            elapsed_ms = int((time.time() - start_time) * 1000)
-            return result["embedding"], elapsed_ms
+        async with httpx.AsyncClient(timeout=min(12.0, EMBED_TIMEOUT_SEC)) as client:
+            for attempt in range(2):
+                try:
+                    resp = await client.post(
+                        f"{get_embedding_ollama_url(DEFAULT_EMBED_MODEL)}/api/embed",
+                        json={"model": DEFAULT_EMBED_MODEL, "input": text, "keep_alive": "24h"}
+                    )
+                    resp.raise_for_status()
+                    vectors = resp.json().get("embeddings", [])
+                    if len(vectors) != 1 or len(vectors[0]) != EMBED_DIMENSIONS:
+                        raise HTTPException(status_code=502, detail="Invalid BGE embedding dimensions")
+                    return vectors[0], int((time.time()-start_time)*1000)
+                except (httpx.RequestError, httpx.HTTPStatusError):
+                    if attempt:
+                        raise
+                    await asyncio.sleep(0.25)
 
 
 async def _generate_embeddings_batch(texts: list, model: str, start_time: float):
@@ -2699,8 +2705,8 @@ async def _generate_embeddings_batch(texts: list, model: str, start_time: float)
             if resp.status_code != 200:
                 raise HTTPException(status_code=500, detail=f"Ollama batch embed error ({model}): {resp.text}")
             result = resp.json()
-            if "embeddings" not in result:
-                raise HTTPException(status_code=500, detail=f"No embeddings field in batch response ({model})")
+            if len(result.get("embeddings", [])) != len(texts) or any(len(v) != EMBED_DIMENSIONS for v in result["embeddings"]):
+                raise HTTPException(status_code=502, detail="Invalid BGE batch dimensions")
             elapsed_ms = int((time.time() - start_time) * 1000)
             return result["embeddings"], elapsed_ms
 
@@ -2711,7 +2717,7 @@ async def embed(request: Request):
         data = await request.json()
         text = data["text"]
         requested_model = data.get("model")
-        model = requested_model or DEFAULT_EMBED_MODEL
+        model = DEFAULT_EMBED_MODEL
         start_time = time.time()
 
     # Truncation disabled: embed full text for better context
@@ -2891,8 +2897,8 @@ async def ws_widget_chat(ws: WebSocket):
 @app.post("/qdrant/create_collection")
 async def create_collection(request: Request):
     data = await request.json()
-    collection_name = data["collection_name"]
-    vector_size = data.get("vector_size", 768)  # Default for nomic-embed-text
+    collection_name = BGE_COLLECTION_PREFIX + data["collection_name"]
+    vector_size = EMBED_DIMENSIONS
     try:
         qdrant.create_collection(
             collection_name=collection_name,
@@ -2906,7 +2912,7 @@ async def create_collection(request: Request):
 async def delete_collection(request: Request):
     """Delete a collection from Qdrant"""
     data = await request.json()
-    collection_name = data["collection_name"]
+    collection_name = BGE_COLLECTION_PREFIX + data["collection_name"]
     try:
         # Check if collection exists before trying to delete
         collections = qdrant.get_collections()
@@ -2932,18 +2938,20 @@ async def list_collections():
         collection_list = []
         
         for collection in collections.collections:
+            if not collection.name.startswith(BGE_COLLECTION_PREFIX):
+                continue
             try:
                 # Get collection info including point count
                 info = qdrant.get_collection(collection.name)
                 collection_list.append({
-                    "name": collection.name,
+                    "name": collection.name[len(BGE_COLLECTION_PREFIX):],
                     "points_count": info.points_count,
                     "status": info.status,
                     "vector_size": info.config.params.vectors.size if hasattr(info.config.params, 'vectors') else None
                 })
             except Exception as e:
                 collection_list.append({
-                    "name": collection.name,
+                    "name": collection.name[len(BGE_COLLECTION_PREFIX):],
                     "error": str(e)
                 })
         
@@ -2959,7 +2967,7 @@ async def list_collections():
 async def get_collection(collection_name: str):
     """Get specific collection info"""
     try:
-        info = qdrant.get_collection(collection_name)
+        info = qdrant.get_collection(BGE_COLLECTION_PREFIX + collection_name)
         return {
             "status": "success",
             "name": collection_name,
@@ -2974,7 +2982,7 @@ async def get_collection(collection_name: str):
 @app.post("/qdrant/add")
 async def add_to_qdrant(request: Request):
     data = await request.json()
-    collection_name = data["collection_name"]
+    collection_name = BGE_COLLECTION_PREFIX + data["collection_name"]
     vector = data["vector"]
     payload = data["payload"]
     point_id = data.get("id", str(uuid.uuid4()))
@@ -2990,7 +2998,7 @@ async def add_to_qdrant(request: Request):
 @app.post("/qdrant/search")
 async def search_qdrant(request: Request):
     data = await request.json()
-    collection_name = data["collection_name"]
+    collection_name = BGE_COLLECTION_PREFIX + data["collection_name"]
     query_vector = data["query_vector"]
     limit = data.get("limit", 5)
     try:
@@ -3012,10 +3020,10 @@ async def search_qdrant(request: Request):
 @app.post("/qdrant/search_text")
 async def search_qdrant_text(request: Request):
     data = await request.json()
-    collection_name = data["collection_name"]
+    collection_name = BGE_COLLECTION_PREFIX + data["collection_name"]
     query_text = data["query_text"]
     limit = data.get("limit", 5)
-    model = data.get("model", DEFAULT_EMBED_MODEL)
+    model = DEFAULT_EMBED_MODEL
     
     try:
         # First generate embedding for the query text
@@ -3045,7 +3053,7 @@ async def search_qdrant_text(request: Request):
 @app.post("/qdrant/search_by_terms")
 async def search_qdrant_by_terms(request: Request):
     data = await request.json()
-    collection_name = data["collection_name"]
+    collection_name = BGE_COLLECTION_PREFIX + data["collection_name"]
     terms = data.get("terms", [])
     limit = int(data.get("limit", 10))
 
@@ -3157,7 +3165,7 @@ async def search_qdrant_by_terms(request: Request):
 async def llm_answer(request: Request):
     data = await request.json()
     prompt = data["prompt"]
-    model = data.get("model", FALLBACK_EMBED_MODEL)
+    model = data.get("model", LEGACY_EXTRACTION_MODEL)
     timeout_seconds = 120.0 if str(model).strip().lower() == "llama3.2:3b" else 60.0
     try:
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
@@ -3178,7 +3186,7 @@ async def extract_keyword(request: Request):
     data = await request.json()
     prompt = data["prompt"]
     max_tokens = data.get("max_tokens", 20)
-    model = data.get("model", FALLBACK_EMBED_MODEL)
+    model = data.get("model", LEGACY_EXTRACTION_MODEL)
     
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -3449,7 +3457,7 @@ async def embed_batch(request: Request):
     if not isinstance(texts, list) or not texts:
         raise HTTPException(status_code=400, detail="'texts' must be a non-empty list")
     requested_model = data.get("model")
-    model = requested_model or DEFAULT_EMBED_MODEL
+    model = DEFAULT_EMBED_MODEL
     results = []
     overall_start = time.time()
 
@@ -4349,11 +4357,11 @@ async def store_data(request: Request):
         logging.info(f"Store data request: org={organization_slug}, type={data_type}, count={len(items)}")
         t_request_start = time.time()
         # Create collection if it doesn't exist
-        collection_name = organization_slug
+        collection_name = BGE_COLLECTION_PREFIX + organization_slug
         try:
             qdrant.create_collection(
                 collection_name=collection_name,
-                vectors_config=VectorParams(size=768, distance=Distance.COSINE)
+                vectors_config=VectorParams(size=EMBED_DIMENSIONS, distance=Distance.COSINE)
             )
         except Exception as e:
             if "already exists" not in str(e):
@@ -4593,7 +4601,7 @@ async def delete_data(request: Request):
         
         logging.info(f"Delete data request: org={organization_slug}, items={len(item_ids)}")
         
-        collection_name = organization_slug
+        collection_name = BGE_COLLECTION_PREFIX + organization_slug
         deleted_count = 0
         failed_deletes = []
         

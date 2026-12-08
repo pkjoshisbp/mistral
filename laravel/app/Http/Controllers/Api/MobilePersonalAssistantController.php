@@ -1212,7 +1212,7 @@ class MobilePersonalAssistantController extends Controller
 
         try {
             if (!$aiAgentService->collectionExists($collectionName)) {
-                $aiAgentService->createCollection($collectionName, 768);
+                $aiAgentService->createCollection($collectionName, 1024);
             }
         } catch (\Throwable $e) {
             Log::warning('Failed to ensure user memory collection', [

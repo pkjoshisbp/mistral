@@ -61,6 +61,17 @@
                                     <button class="btn btn-sm btn-outline-warning" wire:click="openDebugModal({{ $conversation->id }})" title="AI Debug Info">
                                         <i class="fas fa-bug"></i> Debug
                                     </button>
+                                    @if(app(\App\Services\WidgetVisitorBlockService::class)->isSessionBlocked($conversation->organization_id, $conversation->conversation_id))
+                                        <button class="btn btn-sm btn-outline-success" wire:click="unblockVisitor({{ $conversation->id }})" title="Unblock visitor session"><i class="fas fa-unlock"></i> Unblock</button>
+                                    @else
+                                        <button class="btn btn-sm btn-outline-dark" wire:click="blockVisitor({{ $conversation->id }})" wire:confirm="Block this visitor session from further AI chats?" title="Block visitor session"><i class="fas fa-ban"></i> Block</button>
+                                        @if(app(\App\Services\WidgetVisitorBlockService::class)->hasKnownIp($conversation->organization_id, $conversation->conversation_id))
+                                            <button class="btn btn-sm btn-outline-warning" wire:click="blockVisitor({{ $conversation->id }}, true)" wire:confirm="Block this visitor session AND IP? Shared networks may affect other visitors." title="Block visitor IP and session"><i class="fas fa-shield-alt"></i> Block IP</button>
+                                        @endif
+                                    @endif
+                                    @if(app(\App\Services\WidgetVisitorBlockService::class)->isIpBlockedForConversation($conversation->organization_id, $conversation->conversation_id))
+                                        <button class="btn btn-sm btn-outline-success" wire:click="unblockVisitorIp({{ $conversation->id }})" wire:confirm="Remove IP block for this visitor?"><i class="fas fa-unlock"></i> Unblock IP</button>
+                                    @endif
                                     <button class="btn btn-sm btn-outline-danger" wire:click="deleteConversation({{ $conversation->id }})" wire:confirm="Delete this conversation and refund its linked token usage?" title="Delete conversation and refund tokens">
                                         <i class="fas fa-trash"></i> Delete
                                     </button>
@@ -91,7 +102,10 @@
                                             </div>
                                         @endif
                                     </div>
-                                    <span class="badge badge-info ml-2 align-self-start">{{ $conversation->messages->count() }} msg{{ $conversation->messages->count() !== 1 ? 's' : '' }}</span>
+                                    <div class="text-right ml-2">
+                                        <span class="badge badge-info ml-2 align-self-start">{{ $conversation->messages->count() }} msg{{ $conversation->messages->count() !== 1 ? 's' : '' }}</span>
+                                        @include('livewire.admin.partials.conversation-token-usage',['usage'=>$usageByConversation[$conversation->organization_id.':'.$conversation->conversation_id]??null])
+                                    </div>
                                 </div>
                             </div>
                             {{-- Inline expanded messages (when triggered) --}}
@@ -652,6 +666,9 @@ document.addEventListener('DOMContentLoaded', function () {
                 </button>
             </div>
             <div class="modal-body" style="max-height:62vh;overflow-y:auto;">
+                <div class="border rounded p-2 mb-3">
+                    @include('livewire.admin.partials.conversation-token-usage',['usage'=>$usageByConversation[$modalConversation->organization_id.':'.$modalConversation->conversation_id]??null])
+                </div>
                 @if($modalConversation->visitor_email || $modalConversation->visitor_country)
                     <div class="mb-3 p-2 bg-light rounded d-flex flex-wrap gap-2" style="font-size:13px">
                         @if($modalConversation->visitor_email)

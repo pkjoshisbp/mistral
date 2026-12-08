@@ -124,7 +124,7 @@ class QdrantCanonicalizationService
     private function loadCollections(?string $collectionFilter): array
     {
         if ($collectionFilter) {
-            return [$collectionFilter];
+            return ['bge20261207__' . $collectionFilter];
         }
 
         $response = Http::timeout(30)->get("{$this->qdrantUrl}/collections");
@@ -135,7 +135,7 @@ class QdrantCanonicalizationService
         $collections = data_get($response->json(), 'result.collections', []);
 
         return array_values(array_filter(array_map(
-            static fn (array $collection) => (string) ($collection['name'] ?? ''),
+            static fn (array $collection) => str_starts_with((string) ($collection['name'] ?? ''), 'bge20261207__') ? (string) $collection['name'] : '',
             $collections
         )));
     }
@@ -178,7 +178,7 @@ class QdrantCanonicalizationService
         foreach ($points as $point) {
             $payload = (array) ($point['payload'] ?? []);
             $itemId = $this->resolveItemId($payload);
-            $organizationSlug = (string) ($payload['organization_slug'] ?? $collection);
+            $organizationSlug = (string) ($payload['organization_slug'] ?? substr($collection, strlen('bge20261207__')));
             $dataType = (string) ($payload['data_type'] ?? $this->inferDataType($itemId));
 
             if ($itemId === null || $organizationSlug === '' || $dataType === '') {

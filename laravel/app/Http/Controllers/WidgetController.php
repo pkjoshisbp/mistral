@@ -19,6 +19,7 @@ use App\Services\AiAgentService;
 use App\Services\FaqFollowUpService;
 use App\Services\FollowUpStateService;
 use App\Services\Widget\OrganizationWidgetBehaviorRegistry;
+use App\Services\Widget\OrganizationContactResolver;
 use App\Services\Widget\WidgetAttributionService;
 use App\Services\WidgetSpamGuard;
 use App\Services\LocationService;
@@ -52,6 +53,7 @@ class WidgetController
 
     /** Accumulated debug fields for a single chat request — written once per request. */
     private array $debugData = [];
+    private array $savedWidgetTurnTimes = [];
 
     public function __construct(
         AiAgentService $aiAgentService,
@@ -435,6 +437,7 @@ class WidgetController
      */
     public function chat(Request $request, $orgId)
     {
+        $this->savedWidgetTurnTimes = [];
         $requestStartedAt = microtime(true);
         $this->debugData = ['request_type' => 'chat'];
         try {
@@ -523,7 +526,9 @@ class WidgetController
             $responseTone = $settings['response_tone'] ?? 'friendly';
             $responseLanguage = $settings['response_language'] ?? 'auto';
             $rulePolicy = $this->getWidgetRulePolicy($organization);
-            $aiProvider = $this->aiAgentService->getAiProviderForOrganization($organization->id);
+            $aiProvider = $this->requiresFinalLlm($organization)
+                ? 'openai'
+                : $this->aiAgentService->getAiProviderForOrganization($organization->id);
 
             if (!$message) {
                 return response()->json(['error' => 'Message is required'], 400)
@@ -608,6 +613,14 @@ class WidgetController
                 return response()->json(['response' => $handoffText, 'session_id' => $sessionId,
                     'timestamp' => now()->toISOString()])->header('X-Robots-Tag', 'noindex, nofollow');
             }
+            if ($this->conversationV2Enabled($organization) && !$nonPersistentDebugRun) {
+                $category=$this->detectGuardrailCategory($message,$guardrailCategories);
+                if (!$category || $this->isSensitiveCategoryApproved($category,$approvedSensitive)) {
+                    $v2=$this->runLiveConversationV2($organization,$sessionId,$message,$allUserInfo,compact('country','region','location','city'),$request,$sessionMetadata,$requestStartedAt);
+                    if ($v2!==null) return response()->json(array_merge(['response'=>$v2,'session_id'=>$sessionId,'timestamp'=>now()->toISOString()],$this->savedWidgetTurnTimes),200,[],JSON_INVALID_UTF8_SUBSTITUTE)->header('X-Robots-Tag','noindex, nofollow');
+                }
+            }
+
             $previousContextPayloads = $existingConversation->metadata['last_context_payloads'] ?? [];
             $pendingFollowUpState = $this->followUpStateService->getPendingState($existingConversation);
             $hasPendingFollowUpState = is_array($pendingFollowUpState) && !empty($pendingFollowUpState);
@@ -663,7 +676,7 @@ class WidgetController
                 ] : null,
             ], static fn ($value) => !($value === null || $value === [] || $value === '')));
 
-            if ($this->isGreetingOnlyMessage((string) $message)) {
+            if (!$this->requiresFinalLlm($organization) && $this->isGreetingOnlyMessage((string) $message)) {
                 $greetingResponse = $this->buildSimpleGreetingResponse($organization, $allUserInfo);
                 $conversation = $this->saveConversationToDatabase(
                     $organization,
@@ -686,7 +699,7 @@ class WidgetController
                 ])->header('X-Robots-Tag', 'noindex, nofollow');
             }
 
-            if ($this->isExplicitServiceDecline((string) $message)) {
+            if (!$this->requiresFinalLlm($organization) && $this->isExplicitServiceDecline((string) $message)) {
                 $declineResponse = $this->buildServiceDeclineResponse((string) $message);
                 $conversation = $this->saveConversationToDatabase(
                     $organization,
@@ -710,11 +723,12 @@ class WidgetController
             }
 
             if (
-                $this->isMinimalAcknowledgementMessage((string) $message)
+                !$this->requiresFinalLlm($organization)
+                && $this->isMinimalAcknowledgementMessage((string) $message)
                 && !$lastAssistantAskedQuestionForIntent
                 && !$hasExplicitPendingFollowUpPrompt
             ) {
-                $ackResponse = !$this->isGratitudeClosing((string) $message) && $this->isAffirmativeFollowUp((string) $message)
+                $ackResponse = !$this->isGratitudeClosing((string) $message) && !$this->isNeutralAcknowledgementClosing((string) $message) && $this->isAffirmativeFollowUp((string) $message)
                     ? $this->buildAffirmativeContinuationResponse(null)
                     : $this->buildContextualFarewellResponse(
                         $organization,
@@ -769,15 +783,18 @@ class WidgetController
             }
 
             if (
-                $this->isMinimalAcknowledgementMessage((string) $message)
+                !$this->requiresFinalLlm($organization)
+                && $this->isMinimalAcknowledgementMessage((string) $message)
                 && ($lastAssistantAskedQuestionForIntent || $hasExplicitPendingFollowUpPrompt)
             ) {
                 // If the acknowledgement contains a thank-you signal it means the visitor
                 // is closing — not accepting the AI's offer to continue. Treat as farewell.
-                $isThanksClosing = $this->isGratitudeClosing((string) $message);
+                $isThanksClosing = $this->isGratitudeClosing((string) $message)
+                    || $this->isNeutralAcknowledgementClosing((string) $message);
                 $isNegativeOrEndingClosing = $this->isNegativeFollowUp((string) $message)
                     || $this->isConversationEndingPhrase((string) $message)
-                    || $this->isGratitudeClosing((string) $message);
+                    || $this->isGratitudeClosing((string) $message)
+                    || $this->isNeutralAcknowledgementClosing((string) $message);
                 if ($isThanksClosing || $isNegativeOrEndingClosing) {
                     $continuationResponse = $this->buildContextualFarewellResponse(
                         $organization,
@@ -907,6 +924,7 @@ class WidgetController
                 $this->isPolicySupportQuestion((string) $message)
             );
             $allowsKnowledgeRetrieval = $this->queryUnderstandingAllowsKnowledgeRetrieval($queryUnderstanding);
+            if ($this->requiresFinalLlm($organization) && !$this->hasSufficientConversationForNoRetrieval($queryUnderstanding)) $allowsKnowledgeRetrieval = true;
             $this->debugData['extra'] = array_filter([
                 'route_primary' => $routeAnalysis['primary_route'] ?? null,
                 'route_signals' => $routeAnalysis['signals'] ?? [],
@@ -943,7 +961,7 @@ class WidgetController
             );
             // An explicit semantic ambiguity decision takes precedence over retrieval.
             // A missing KB answer or low similarity score alone must never trigger this path.
-            if (($queryUnderstanding['clarification_needed'] ?? false) === true
+            if (!$this->requiresFinalLlm($organization) && ($queryUnderstanding['clarification_needed'] ?? false) === true
                 && trim((string) ($queryUnderstanding['clarification_question'] ?? '')) !== ''
                 && ($intentResult['intent'] ?? null) !== 'human_handoff') {
                 $clarificationResponse = trim((string) $queryUnderstanding['clarification_question']);
@@ -998,7 +1016,7 @@ class WidgetController
                 ]);
             }
 
-            if ($this->isNumericOnlyMessage($message)
+            if (!$this->requiresFinalLlm($organization) && $this->isNumericOnlyMessage($message)
                 && !$this->shouldBypassNumericGuard($existingConversation)
                 && !$this->hasAuthoritativeQueryUnderstanding($queryUnderstanding)
             ) {
@@ -1217,7 +1235,7 @@ class WidgetController
 
             $catalogPlanAnswer = app(\App\Services\StructuredData\PricingCatalogProvider::class)
                 ->answerNamedPlan($organization, (string) $message, (string) $lastUserMessage);
-            if ($catalogPlanAnswer !== null) {
+            if (!$this->requiresFinalLlm($organization) && $catalogPlanAnswer !== null) {
                 $conversation = $this->saveConversationToDatabase(
                     $organization, $sessionId, $message, $catalogPlanAnswer, $allUserInfo,
                     compact('country', 'region', 'location', 'city'), $intentResult
@@ -1437,7 +1455,7 @@ class WidgetController
                                         $productCount = count($products);
 
                                     // Sort products by price (ascending) for accurate price queries
-                                    usort($products, function($a, $b) {
+                                    if (preg_match('/\b(price|cheapest|cost|expensive|budget|affordable)\b/i', (string) $message)) usort($products, function($a, $b) {
                                         return floatval($a['price']) <=> floatval($b['price']);
                                     });
 
@@ -1473,7 +1491,7 @@ class WidgetController
                                     }
 
                                     $exampleCount    = min(5, $productCount);
-                                    $shopifyContext .= "Products (sorted by price):\n";
+                                    $shopifyContext .= "Products (ranked by relevance unless price requested):\n";
                                     for ($i = 0; $i < $exampleCount; $i++) {
                                         $p = $products[$i];
                                         $shopifyContext .= "- {$p['title']}: {$p['currency']} {$p['price']}";
@@ -1484,7 +1502,7 @@ class WidgetController
                                         }
                                         $shopifyContext .= "\n";
 
-                                        if ($isSpecificMatch && !empty($p['description'])) {
+                                        if (!empty($p['description'])) {
                                             // Exact product descriptions often put dimensions and
                                             // pack sizes after the introductory copy. Keep enough of
                                             // the verified description to include those specifications.
@@ -1493,10 +1511,10 @@ class WidgetController
                                         if ($isSpecificMatch && !empty($p['skus'])) {
                                             $shopifyContext .= "  SKU: " . implode(', ', array_filter(array_map('strval', $p['skus']))) . "\n";
                                         }
-                                        if ($isSpecificMatch && !empty($p['variants'])) {
-                                            $variantTitles = array_filter(array_column($p['variants'], 'title'), fn($v) => $v !== 'Default Title');
+                                        if (!empty($p['variants'])) {
+                                            $variantTitles = array_map(static fn ($v) => ($v['title'] ?? 'Default Title') . (array_key_exists('available', $v) ? ($v['available'] ? ' (available)' : ' (unavailable)') : ' (stock unverified)'), array_filter($p['variants'], static fn ($v) => ($v['title'] ?? '') !== 'Default Title'));
                                             if (!empty($variantTitles)) {
-                                                $shopifyContext .= "  Available sizes/variants: " . implode(', ', $variantTitles) . "\n";
+                                                $shopifyContext .= "  Listed variants and availability: " . implode(', ', $variantTitles) . "\n";
                                             }
                                         }
                                         if (!empty($p['url'])) {
@@ -1527,10 +1545,10 @@ class WidgetController
 
                                 // Cache ONLY when the API returned actual data.
                                 // Never overwrite existing cached order data with an empty result.
-                                if ($hasShopifyData && !empty($shopifyContext)) {
+                                if ($hasShopifyData && !empty($shopifyContext) && ($shopifySpecificMatch ?? true)) {
                                     $ttlH = (int)(($organization->settings['chat_history_ttl_hours'] ?? null) ?: 24);
                                     $this->cacheShopifyData($sessionId, $shopifyContext, $ttlH);
-                                } elseif (!$hasShopifyData && !empty($cachedShopifyData)) {
+                                } elseif (!$hasShopifyData && !empty($cachedShopifyData) && ($data['query_type'] ?? '') !== 'products') {
                                     // API returned nothing — fall back to data cached earlier this session.
                                     $shopifyContext = $cachedShopifyData;
                                     $hasShopifyData = true;
@@ -1626,6 +1644,7 @@ class WidgetController
             if (!$canReusePreviousContext && !$liveData && !$skipFollowUpRetrieval && $allowsKnowledgeRetrieval) {
                 $routeSignals = is_array($routeAnalysis['signals'] ?? null) ? $routeAnalysis['signals'] : [];
                 $isPureShopifyProductRoute = $hasShopifyData
+                    && ($shopifySpecificMatch ?? false)
                     && (bool) ($routeAnalysis['requires_product_resolution'] ?? false)
                     && empty(array_intersect($routeSignals, ['policy_questions', 'fulfillment_questions', 'schedule_questions']));
 
@@ -1924,7 +1943,8 @@ class WidgetController
             if ($directCatalogContext !== '') {
                 $context .= ($context !== '' ? "\n" : '') . $directCatalogContext . "\n";
             }
-            $deferKnowledgeShortcutsToModel = $isRelatedFollowUp
+            $deferKnowledgeShortcutsToModel = $this->requiresFinalLlm($organization)
+                || $isRelatedFollowUp
                 || $this->queryHasMultipleExplicitFacets((string) $messageForInference);
 
             // Persist last context payloads for follow-up continuity (limit to top 5)
@@ -1943,7 +1963,7 @@ class WidgetController
                 (string) $searchQuery,
                 $orderedResults
             );
-            if ($catalogBudgetResponse !== null && $this->queryUnderstandingIntentMatches(
+            if (!$this->requiresFinalLlm($organization) && $catalogBudgetResponse !== null && $this->queryUnderstandingIntentMatches(
                 $queryUnderstanding,
                 ['product_search', 'pricing'],
                 true
@@ -2055,6 +2075,8 @@ class WidgetController
             $orgEmail = $organization->contact_email ?? null;
             $orgPhone = $organization->contact_phone ?? null;
             $orgDesc  = $organization->description ? trim($this->htmlToPlainWithLinks($organization->description)) : null;
+            $directoryContext = app(OrganizationContactResolver::class)->directoryContext($organization);
+            if ($directoryContext !== '') $orgDesc = trim(($orgDesc ?? '')."\n".$directoryContext);
 
             $isPricingLikeQuery = $this->queryUnderstandingIntentMatches(
                 $queryUnderstanding,
@@ -2120,7 +2142,7 @@ class WidgetController
                 (string) $message,
                 $organization
             );
-            if ($isPricingLikeQuery && $deterministicPricingPlanResponse !== null && !$hasShopifyData) {
+            if (!$deferKnowledgeShortcutsToModel && $isPricingLikeQuery && $deterministicPricingPlanResponse !== null && !$hasShopifyData) {
                 $conversation = $this->saveConversationToDatabase(
                     $organization,
                     $sessionId,
@@ -2245,8 +2267,8 @@ class WidgetController
                 if (!$shopifySpecificMatch) {
                     // Products returned are a general catalog, not a match for what was asked.
                     // Instruct LLM to clarify rather than list unrelated products.
-                    $finalContext = "LIVE STORE DATA (general catalog — the specific product requested was NOT found):\n\n" . $shopifyContext . "\n\n";
-                    $finalContext .= "INSTRUCTION: A catalog search did not find an exact match. This does not prove the store does not carry the item. Only discuss this result if the current user request is actually about a product. Say you could not find an exact match and ask for its name or SKU; do not list unrelated catalog items. For support or handoff requests, address that request instead.\n\n";
+                    $finalContext = "LIVE STORE DATA (candidate products — exact match not established):\n\n" . $shopifyContext . "\n\n";
+                    $finalContext .= "INSTRUCTION: Evaluate candidate products together with the knowledge base. Distinguish product identity from requested attributes. If relevant products exist, show them and separately explain whether the requested variant and its stock are verified. Knowledge-base evidence may establish product existence but not live stock. Never present unrelated items or infer stock from a product listing. If no relevant evidence exists, say you could not verify a match and offer assistance. For support or handoff requests, address that request instead.\n\n";
                 } else {
                     $finalContext = "LIVE STORE DATA (use this as your primary source):\n\n" . $shopifyContext . "\n\n";
                 }
@@ -2322,7 +2344,7 @@ class WidgetController
                 ])->header('X-Robots-Tag', 'noindex, nofollow');
             }
 
-            if ($this->shouldUseUnsupportedNoContextFallback(
+            if (!$deferKnowledgeShortcutsToModel && $this->shouldUseUnsupportedNoContextFallback(
                 (string) $message,
                 $organization,
                 (string) $context,
@@ -2454,7 +2476,7 @@ class WidgetController
 
             // An inferred contact intent must not override the visitor's actual request.
             // Only an explicit request for contact details may skip final answer generation.
-            if (!$isRelatedFollowUp && $this->shouldUseDeterministicContactShortcut((string) $message)) {
+            if (!$deferKnowledgeShortcutsToModel && !$isRelatedFollowUp && $this->shouldUseDeterministicContactShortcut((string) $message)) {
                 $contactResponse = $this->buildDeterministicContactQueryResponse($organization, (string) $message, $searchResults ?? null);
 
                 $conversation = $this->saveConversationToDatabase(
@@ -2750,7 +2772,8 @@ class WidgetController
                         $finalFaqResponse,
                         $organization->contact_email ?? null,
                         $organization->contact_phone ?? null,
-                        $organization->website ?: config('app.url')
+                        $organization->website ?: config('app.url'),
+                        $this->contactEvidencePhones((string) $directResponse)
                     );
                 }
                 $faqContactsSanitized = $finalFaqResponse !== $faqResponseBeforeContactSanitization;
@@ -3325,8 +3348,13 @@ class WidgetController
                 $systemPrompt .= " " . $supplementaryInstruction;
             }
 
+            $platformBillingInstruction = $this->organizationWidgetBehaviors->platformBillingInstruction($organization, (string) $message, $allUserInfo);
+            if ($platformBillingInstruction !== '') {
+                $systemPrompt .= "\n" . $platformBillingInstruction;
+            }
             $systemPrompt .= "\n" . $this->buildOrganizationScopeSafeguardInstruction();
             $systemPrompt .= "\n" . $this->buildWidgetPersonalizationInstruction($allUserInfo);
+            $systemPrompt .= "\n" . $this->buildConversationalClosingInstruction();
             $systemPrompt .= "\n\nANSWER LENGTH: Give a concise but complete reply, typically 2-4 sentences for simple questions. Longer responses are appropriate when needed for policies, steps or multiple questions. Never end mid-sentence or omit essential facts merely to meet a length target.\n\nOUTPUT ENVELOPE: Return JSON ONLY with keys: response (string), entity (string), resolved_anchor (string), anchor_facets (string array), topics_covered (string array), follow_up (object|null with type and topic array).";
             $systemPrompt .= " Keep response natural and concise for users. Do not add proactive follow-up questions, closing sales questions, or optional next-step questions. Set follow_up=null unless a clarifying question is strictly needed to understand the user's current ambiguous message.";
             $systemPrompt .= " Use resolved_anchor as the canonical subject of the CURRENT user turn, even when the user omitted it in a follow-up. Preserve exact product, test, class, service, order, or item names from CURRENT CONTEXT when available. Use anchor_facets for short qualifiers like stock, price, admission, fee, timing, requirement, delivery, size, color, or schedule.";
@@ -3377,6 +3405,7 @@ class WidgetController
                 $openAiOptions['persist_response_state'] = !$nonPersistentDebugRun;
                 $openAiOptions['visitor_continuity_key'] = $visitorContinuityKey;
                 $openAiOptions['state_context'] = (string) $finalContext;
+                $openAiOptions['conversation_history'] = $conversationHistoryForUnderstanding;
                 if (!empty($queryUnderstanding['_response_id'])) {
                     $openAiOptions['previous_response_id'] = (string) $queryUnderstanding['_response_id'];
                 }
@@ -3392,6 +3421,7 @@ class WidgetController
                 $openAiOptions['persist_response_state'] = !$nonPersistentDebugRun;
                 $openAiOptions['visitor_continuity_key'] = $visitorContinuityKey;
                 $openAiOptions['state_context'] = (string) $finalContext;
+                $openAiOptions['conversation_history'] = $conversationHistoryForUnderstanding;
                 if (!empty($queryUnderstanding['_response_id'])) {
                     $openAiOptions['previous_response_id'] = (string) $queryUnderstanding['_response_id'];
                 }
@@ -3414,6 +3444,11 @@ class WidgetController
             $oneCallEnvelopeRetrySucceeded = false;
             $usedVerifiedKnowledgeFallback = false;
             if (!$aiResponse || !isset($aiResponse['message']['content'])) {
+                // No generated GPT answer: fail visibly rather than return a stored FAQ
+                // or silently switch the organization's model to a local model.
+                if ($this->requiresFinalLlm($organization)) {
+                    throw new \RuntimeException('Final GPT response unavailable; deterministic answer suppressed');
+                }
                 $verifiedKnowledgeFallback = $this->buildVerifiedKnowledgeFailureFallback(
                     (string) $message,
                     $exactFaqMatch,
@@ -3553,7 +3588,7 @@ class WidgetController
                 'session_id' => $sessionId,
                 'raw_ai_response_preview' => substr((string) $rawResponseText, 0, 300) . '...',
             ]);
-            if (is_array($shopifyData) && (($shopifyData['success'] ?? false) === true)) {
+            if (!$this->requiresFinalLlm($organization) && is_array($shopifyData) && (($shopifyData['success'] ?? false) === true)) {
                 $structuredShopifyPolicyResponse = $this->buildStructuredShopifyPolicyResponse(
                     (string) $message,
                     $shopifyData,
@@ -3609,7 +3644,7 @@ class WidgetController
                     $organization,
                     !empty($hasShopifyData) ? $shopifyData : null
                 );
-            if ($structuredPromotionResponse !== null) {
+            if (!$this->requiresFinalLlm($organization) && $structuredPromotionResponse !== null) {
                 $responseText = $structuredPromotionResponse;
             }
             $responseText = $this->normalizeAiResponse($responseText);
@@ -3638,12 +3673,11 @@ class WidgetController
             // Enforce official contacts only (no hallucinated emails/phones)
             $responseTextBefore = $responseText;
             if (empty($hasShopifyData)) {
-                $trustedFaqPhones = $this->organizationWidgetBehaviors->shouldPreserveFaqContacts(
-                    $organization,
-                    $exactFaqMatch ?? null
-                )
-                    ? $this->extractPhoneNumbersFromText((string) ($exactFaqMatch['response'] ?? ''))
-                    : [];
+                $trustedFaqPhones = array_merge(
+                    $this->contactEvidencePhones((string) ($context ?? '')),
+                    $this->contactEvidencePhones((string) ($exactFaqMatch['response'] ?? '')),
+                    $this->extractPhoneNumbersFromText(app(OrganizationContactResolver::class)->directoryContext($organization))
+                );
                 $responseText = $this->enforceOfficialContacts(
                     $responseText,
                     $orgEmail,
@@ -3662,7 +3696,7 @@ class WidgetController
             }
 
             $hallucinationBlocked = false;
-            if ($this->shouldBlockRoleQueryWithoutContext($message, $finalContext ?? '')) {
+            if (!$this->requiresFinalLlm($organization) && $this->shouldBlockRoleQueryWithoutContext($message, $finalContext ?? '')) {
                 $responseText = $this->getRoleInfoUnavailableResponse();
                 $hallucinationBlocked = true;
             } else {
@@ -3697,7 +3731,8 @@ class WidgetController
                 $this->buildFinalAnswerVerifiedContext($organization, (string) ($finalContext ?? '')),
                 $responseText,
                 is_array($routeAnalysis ?? null) ? $routeAnalysis : [],
-                (string) $sessionId
+                (string) $sessionId,
+                (string) ($context ?? '')
             );
             $responseText = $this->normalizeAiResponse((string) $answerAlignment['response']);
             if (($answerAlignment['validated'] ?? false) && ($answerAlignment['status'] ?? 'pass') !== 'pass') {
@@ -3777,6 +3812,8 @@ class WidgetController
                     }
                 }
             }
+
+            $responseText = $this->ensureValidResponseUtf8($responseText, (string) $answerAlignment['response']);
 
             // Save conversation to database
             $conversation = $this->saveConversationToDatabase(
@@ -3887,11 +3924,11 @@ class WidgetController
             $chatHistoryTtl = (int) (($organization->settings['chat_history_ttl_hours'] ?? null) ?: 24);
             $this->appendToChatContextCache($sessionId, (string) $message, (string) $responseText, $chatHistoryTtl);
 
-            return response()->json([
+            return response()->json(array_merge([
                 'response' => $responseText,
                 'session_id' => $sessionId,
                 'timestamp' => now()->toISOString()
-            ])->header('X-Robots-Tag', 'noindex, nofollow');
+            ], $this->savedWidgetTurnTimes), 200, [], JSON_INVALID_UTF8_SUBSTITUTE)->header('X-Robots-Tag', 'noindex, nofollow');
 
         } catch (\Exception $e) {
             Log::error('Widget chat error', [
@@ -3912,6 +3949,7 @@ class WidgetController
      */
     public function streamChat(Request $request, $orgId)
     {
+        $this->savedWidgetTurnTimes = [];
         $requestStartedAt = microtime(true);
         $this->debugData = ['request_type' => 'stream'];
         $organization = is_numeric($orgId)
@@ -3990,7 +4028,8 @@ class WidgetController
         $approvedSensitive = $settings['approved_sensitive_categories'] ?? [];
         $responseTone = $settings['response_tone'] ?? 'friendly';
         $responseLanguage = $settings['response_language'] ?? 'auto';
-        $deferKnowledgeShortcutsToModel = $this->queryHasMultipleExplicitFacets((string) $message);
+        $deferKnowledgeShortcutsToModel = $this->requiresFinalLlm($organization)
+            || $this->queryHasMultipleExplicitFacets((string) $message);
         
         if (!$message) {
             return response()->json(['error' => 'Message is required'], 400);
@@ -4128,14 +4167,23 @@ class WidgetController
             ]);
         }
 
+        if ($this->conversationV2Enabled($organization) && !$nonPersistentDebugRun) {
+            $v2=$this->runLiveConversationV2($organization,$sessionId,$message,$allUserInfo,compact('country','region','location','city'),$request,$sessionMetadata,$requestStartedAt);
+            if ($v2!==null) return response()->stream(function() use($v2){
+                $this->initStreamOutput();
+                echo "data: ".json_encode(['content'=>$v2,'done'=>true],JSON_INVALID_UTF8_SUBSTITUTE)."\n\n";
+                $this->streamFlush();
+            },200,['Content-Type'=>'text/event-stream','Cache-Control'=>'no-cache','X-Accel-Buffering'=>'no','X-Robots-Tag'=>'noindex, nofollow']);
+        }
+
         $rulePolicy = $this->getWidgetRulePolicy($organization);
 
         $pendingFollowUpState = $this->followUpStateService->getPendingState($existingConversation);
 
-        return response()->stream(function () use ($organization, $message, $messageForInference, $languagePromptInstruction, $allowNoContextInstructionalResponse, $sessionId, $request, $allUserInfo, $visitorContinuityKey, $country, $region, $location, $city, $sessionMetadata, $verifiedOnly, $responseTone, $responseLanguage, $rulePolicy, $pendingFollowUpState, $deferKnowledgeShortcutsToModel) {
+        return response()->stream(function () use ($organization, $message, $messageForInference, $languagePromptInstruction, $allowNoContextInstructionalResponse, $sessionId, $request, $allUserInfo, $visitorContinuityKey, $country, $region, $location, $city, $sessionMetadata, $verifiedOnly, $responseTone, $responseLanguage, $rulePolicy, $pendingFollowUpState, $deferKnowledgeShortcutsToModel, $guardrailCategories, $approvedSensitive) {
             $this->initStreamOutput();
 
-            if ($this->isGreetingOnlyMessage((string) $message)) {
+            if (!$this->requiresFinalLlm($organization) && $this->isGreetingOnlyMessage((string) $message)) {
                 $greetingResponse = $this->buildSimpleGreetingResponse($organization, $allUserInfo);
                 echo "data: " . json_encode(['content' => $greetingResponse, 'done' => true]) . "\n\n";
                 $this->streamFlush();
@@ -4152,7 +4200,7 @@ class WidgetController
                 return;
             }
 
-            if ($this->isExplicitServiceDecline((string) $message)) {
+            if (!$this->requiresFinalLlm($organization) && $this->isExplicitServiceDecline((string) $message)) {
                 $declineResponse = $this->buildServiceDeclineResponse((string) $message);
                 echo "data: " . json_encode(['content' => $declineResponse, 'done' => true]) . "\n\n";
                 $this->streamFlush();
@@ -4176,11 +4224,12 @@ class WidgetController
             $hasPendingFollowUpStateForEnding = is_array($pendingFollowUpState) && !empty($pendingFollowUpState);
 
             if (
-                $this->isMinimalAcknowledgementMessage((string) $message)
+                !$this->requiresFinalLlm($organization)
+                && $this->isMinimalAcknowledgementMessage((string) $message)
                 && !$lastAssistantAskedQuestionForEnding
                 && !$hasPendingFollowUpStateForEnding
             ) {
-                $ackResponse = !$this->isGratitudeClosing((string) $message) && $this->isAffirmativeFollowUp((string) $message)
+                $ackResponse = !$this->isGratitudeClosing((string) $message) && !$this->isNeutralAcknowledgementClosing((string) $message) && $this->isAffirmativeFollowUp((string) $message)
                     ? $this->buildAffirmativeContinuationResponse(null)
                     : $this->buildContextualFarewellResponse(
                         $organization,
@@ -4206,12 +4255,14 @@ class WidgetController
             }
 
             if (
-                $this->isMinimalAcknowledgementMessage((string) $message)
+                !$this->requiresFinalLlm($organization)
+                && $this->isMinimalAcknowledgementMessage((string) $message)
                 && ($lastAssistantAskedQuestionForEnding || $hasPendingFollowUpStateForEnding)
             ) {
                 $isNegativeOrEndingClosing = $this->isNegativeFollowUp((string) $message)
                     || $this->isConversationEndingPhrase((string) $message)
-                    || $this->isGratitudeClosing((string) $message);
+                    || $this->isGratitudeClosing((string) $message)
+                    || $this->isNeutralAcknowledgementClosing((string) $message);
                 $continuationResponse = $isNegativeOrEndingClosing
                     ? $this->buildContextualFarewellResponse(
                         $organization,
@@ -4237,7 +4288,7 @@ class WidgetController
                 return;
             }
 
-            if ($this->shouldTreatAsConversationEnding($message, $lastAssistantAskedQuestionForEnding, $hasPendingFollowUpStateForEnding)) {
+            if (!$this->requiresFinalLlm($organization) && $this->shouldTreatAsConversationEnding($message, $lastAssistantAskedQuestionForEnding, $hasPendingFollowUpStateForEnding)) {
                 $closingResponses = [
                     "No problem! Feel free to reach out if you need anything.",
                     "Understood! Let me know if you have any questions later.",
@@ -4266,7 +4317,9 @@ class WidgetController
                 // Build context (simplified version - you can reuse logic from chat())
                 $aiService = app(AiAgentService::class);
                 $actionService = app(\App\Services\ActionService::class);
-                $aiProvider = $this->aiAgentService->getAiProviderForOrganization($organization->id);
+                $aiProvider = $this->requiresFinalLlm($organization)
+                ? 'openai'
+                : $this->aiAgentService->getAiProviderForOrganization($organization->id);
                 $conversationHistoryForUnderstanding = $this->getConversationHistoryForUnderstanding(
                     $organization,
                     (string) $sessionId
@@ -4329,7 +4382,7 @@ class WidgetController
                 $queryUnderstanding = $this->reconcileClarificationWithKnowledge(
                     $queryUnderstanding, $streamRouteAnalysis
                 );
-                if (($queryUnderstanding['clarification_needed'] ?? false) === true
+                if (!$this->requiresFinalLlm($organization) && ($queryUnderstanding['clarification_needed'] ?? false) === true
                     && trim((string) ($queryUnderstanding['clarification_question'] ?? '')) !== ''
                     && ($queryUnderstanding['intent'] ?? null) !== 'human_handoff') {
                     $clarificationResponse = trim((string) $queryUnderstanding['clarification_question']);
@@ -4351,6 +4404,7 @@ class WidgetController
                     $this->isPolicySupportQuestion((string) $message)
                 );
                 $allowsKnowledgeRetrieval = $this->queryUnderstandingAllowsKnowledgeRetrieval($queryUnderstanding);
+                if ($this->requiresFinalLlm($organization) && !$this->hasSufficientConversationForNoRetrieval($queryUnderstanding)) $allowsKnowledgeRetrieval = true;
 
                 $lastAssistantMessage = $this->getLastAssistantMessage($organization, $sessionId);
                 $lastAssistantAskedQuestion = is_string($lastAssistantMessage)
@@ -4468,7 +4522,7 @@ class WidgetController
 
                 $catalogPlanAnswer = app(\App\Services\StructuredData\PricingCatalogProvider::class)
                     ->answerNamedPlan($organization, (string) $message, (string) $lastUserMessage);
-                if ($catalogPlanAnswer !== null) {
+                if (!$this->requiresFinalLlm($organization) && $catalogPlanAnswer !== null) {
                     echo "data: " . json_encode(['content' => $catalogPlanAnswer, 'done' => true]) . "\n\n";
                     $this->streamFlush();
                     $conversation = $this->saveConversationToDatabase(
@@ -4809,7 +4863,7 @@ class WidgetController
                     (string) $searchQuery,
                     $resultsForPayloadCache
                 );
-                if ($catalogBudgetResponse !== null && $this->queryUnderstandingIntentMatches(
+                if (!$this->requiresFinalLlm($organization) && $catalogBudgetResponse !== null && $this->queryUnderstandingIntentMatches(
                     $queryUnderstanding,
                     ['product_search', 'pricing'],
                     true
@@ -4978,14 +5032,14 @@ class WidgetController
                     }
                 }
 
-                if (!$hasShopifyData) {
+                if (!$this->requiresFinalLlm($organization) && !$liveData) {
                     $deterministicPricingPlanResponse = $this->buildDeterministicPricingPlanResponse(
-                        $orderedResults,
+                        $resultsForPayloadCache,
                         (string) $message,
                         $organization
                     );
 
-                    if ($isPricingLikeQuery && $deterministicPricingPlanResponse !== null) {
+                    if (!$deferKnowledgeShortcutsToModel && $isPricingLikeQuery && $deterministicPricingPlanResponse !== null) {
                         echo "data: " . json_encode(['content' => $deterministicPricingPlanResponse, 'done' => true]) . "\n\n";
                         $this->streamFlush();
 
@@ -5141,7 +5195,7 @@ class WidgetController
                 }
 
                 // Match the non-streaming path: classification alone cannot force contact details.
-                if (!$isRelatedFollowUp && $this->shouldUseDeterministicContactShortcut((string) $message)) {
+                if (!$deferKnowledgeShortcutsToModel && !$isRelatedFollowUp && $this->shouldUseDeterministicContactShortcut((string) $message)) {
                     $contactResponse = $this->buildDeterministicContactQueryResponse(
                         $organization,
                         (string) $message,
@@ -5226,7 +5280,7 @@ class WidgetController
                     return;
                 }
 
-                if ($this->shouldUseUnsupportedNoContextFallback(
+                if (!$deferKnowledgeShortcutsToModel && $this->shouldUseUnsupportedNoContextFallback(
                     (string) $message,
                     $organization,
                     (string) $context,
@@ -5559,7 +5613,7 @@ class WidgetController
                     return;
                 }
 
-                if ($this->shouldBlockRoleQueryWithoutContext($message, $context)) {
+                if (!$deferKnowledgeShortcutsToModel && $this->shouldBlockRoleQueryWithoutContext($message, $context)) {
                     $safeResponse = $this->getRoleInfoUnavailableResponse();
                     echo "data: " . json_encode(['content' => $safeResponse, 'done' => true]) . "\n\n";
                     $this->streamFlush();
@@ -5773,7 +5827,7 @@ class WidgetController
                 $orgEmail = $organization->contact_email ?? null;
                 $orgPhone = $organization->contact_phone ?? null;
 
-                if ($this->queryUnderstandingIntentMatches(
+                if (!$this->requiresFinalLlm($organization) && $this->queryUnderstandingIntentMatches(
                     $queryUnderstanding,
                     ['callback_request'],
                     $this->isCallbackRequest($message)
@@ -6028,8 +6082,13 @@ class WidgetController
                 }
 
                 $systemPrompt .= "\nANSWER LENGTH: Give a concise but complete reply, typically 2-4 sentences for simple questions. Longer responses are appropriate for policies, steps or multiple questions. Never end mid-sentence or omit essential facts merely to meet a length target.";
-                $systemPrompt .= "\n" . $this->buildOrganizationScopeSafeguardInstruction();
+                $platformBillingInstruction = $this->organizationWidgetBehaviors->platformBillingInstruction($organization, (string) $message, $allUserInfo);
+            if ($platformBillingInstruction !== '') {
+                $systemPrompt .= "\n" . $platformBillingInstruction;
+            }
+            $systemPrompt .= "\n" . $this->buildOrganizationScopeSafeguardInstruction();
                 $systemPrompt .= "\n" . $this->buildWidgetPersonalizationInstruction($allUserInfo);
+                $systemPrompt .= "\n" . $this->buildConversationalClosingInstruction();
 
                 $lowThinkingMode = $this->shouldUseLowThinkingMode(
                     (string) $message,
@@ -6095,6 +6154,7 @@ class WidgetController
                     $openAiOptions['persist_response_state'] = true;
                     $openAiOptions['visitor_continuity_key'] = $visitorContinuityKey;
                     $openAiOptions['state_context'] = (string) $context;
+                    $openAiOptions['conversation_history'] = $conversationHistoryForUnderstanding;
                     if (!empty($queryUnderstanding['_response_id'])) {
                         $openAiOptions['previous_response_id'] = (string) $queryUnderstanding['_response_id'];
                     }
@@ -6120,6 +6180,19 @@ class WidgetController
                             'successful' => false,
                             'reason' => 'empty_response',
                         ];
+                        if ($this->requiresFinalLlm($organization)) {
+                            Log::error('Final GPT stream response unavailable; no model/template fallback', [
+                                'organization_id' => $organization->id,
+                                'session_id' => $sessionId,
+                            ]);
+                            echo "data: " . json_encode([
+                                'content' => "The response service is temporarily unavailable. Please try again.",
+                                'done' => true,
+                                'error' => true,
+                            ]) . "\n\n";
+                            $this->streamFlush();
+                            return;
+                        }
                         $useOpenAiFallback = false;
                     }
                 }
@@ -6510,7 +6583,8 @@ class WidgetController
                     ),
                     $finalResponse,
                     is_array($routeAnalysis ?? null) ? $routeAnalysis : [],
-                    (string) $sessionId
+                    (string) $sessionId,
+                    (string) ($context ?? '')
                 );
                 $finalResponse = $this->normalizeAiResponse((string) $answerAlignment['response']);
                 if (($answerAlignment['validated'] ?? false) && ($answerAlignment['status'] ?? 'pass') !== 'pass') {
@@ -6564,7 +6638,7 @@ class WidgetController
                 }
 
                 if (!empty($postfixParts)) {
-                    $suffix = "\n\n" . implode("\n\n", $postfixParts);
+                    $suffix = $this->ensureValidResponseUtf8("\n\n" . implode("\n\n", $postfixParts));
                     if (empty($deferStreamUntilPostProcess)) {
                         echo "data: " . json_encode(['content' => $suffix, 'done' => true]) . "\n\n";
                         $this->streamFlush();
@@ -6572,8 +6646,9 @@ class WidgetController
                     $finalResponse = trim($finalResponse) . $suffix;
                 }
 
+                $finalResponse = $this->ensureValidResponseUtf8($finalResponse, (string) $answerAlignment['response']);
                 if (!empty($deferStreamUntilPostProcess)) {
-                    echo "data: " . json_encode(['content' => $finalResponse, 'done' => true]) . "\n\n";
+                    echo "data: " . json_encode(['content' => $finalResponse, 'done' => true], JSON_INVALID_UTF8_SUBSTITUTE) . "\n\n";
                     $this->streamFlush();
                 }
 
@@ -6722,6 +6797,69 @@ class WidgetController
             'X-Accel-Buffering' => 'no',
             'X-Robots-Tag' => 'noindex, nofollow'
         ]);
+    }
+
+    private function conversationV2Enabled(Organization $organization): bool
+    {
+        // An explicit per-organization flag permits immediate rollback.
+        return ($organization->settings['conversation_v2_live'] ?? true) === true;
+    }
+
+    private function runLiveConversationV2(Organization $organization,string $sessionId,string $message,array $userInfo,array $locationInfo,Request $request,array $sessionMetadata,float $startedAt): ?string
+    {
+        $history=$this->getConversationHistoryForUnderstanding($organization,$sessionId,12);
+        $localStart=microtime(true);
+        $advice=app(\App\Services\ConversationV2\LocalSupervisor::class)->advise($message,$history);
+        $localMs=(int)round((microtime(true)-$localStart)*1000);
+        try {
+            $result=app(\App\Services\ConversationV2\Engine::class)->answer($organization,$message,$history,null,['name'=>$userInfo['name']??null],$advice);
+        } catch (\Throwable $e) {
+            Log::warning('V2 live engine unavailable',['organization_id'=>$organization->id,'exception'=>get_class($e)]);
+            return null;
+        }
+        $usage=$result['usage']??[];
+        $answer=(string)($result['response']??'');
+        if((int)($usage['total_tokens']??0)>0){
+            $this->aiAgentService->logWidgetTokenUsage($organization->id,[['role'=>'user','content'=>$message]],$answer,'llm_chat_v2',$sessionId,$result['model']??null,[
+                'prompt_tokens'=>(int)($usage['input_tokens']??0),
+                'completion_tokens'=>(int)($usage['output_tokens']??0),
+                'total_tokens'=>(int)$usage['total_tokens'],
+                'cached_input_tokens'=>$result['cached_input_tokens']??null,
+                'reasoning_tokens'=>$result['reasoning_tokens']??null,
+            ]);
+        }
+        if(($result['status']??'')!=='ok' || trim($answer)==='' || $this->looksLikeVisibleReasoningLeak($answer)){
+            Log::warning('V2 live fallback',['organization_id'=>$organization->id,'session_id'=>$sessionId,'local_advice'=>$advice]);
+            return null;
+        }
+        $answer=$this->stripInternalEnvelopeMetadata($answer);
+        $answer=$this->stripUserFacingInternalDecisionLanguage($answer);
+        if(trim($answer)==='') return null;
+        // Once V2 succeeds, do not fall through to the old generation path.
+        // Preserve existing persistence and notification hooks exactly once.
+        $this->debugData['organization_id']=$organization->id;
+        $this->debugData['session_id']=$sessionId;
+        $this->debugData['user_message']=$message;
+        $this->debugData['response_path']='conversation_v2_live';
+        $this->debugData['ai_provider']='openai';
+        $this->debugData['model_used']=$result['model']??null;
+        $this->debugData['input_tokens']=$usage['input_tokens']??null;
+        $this->debugData['output_tokens']=$usage['output_tokens']??null;
+        $this->debugData['total_elapsed_ms']=(int)round((microtime(true)-$startedAt)*1000);
+        $this->mergeDebugExtra(['local_advice'=>$advice,'local_elapsed_ms'=>$localMs,'supervisor'=>$result['supervisor']??[],'retrieval_trace'=>$result['tools']??[],'gpt_usage'=>$usage]);
+        $conversation=$this->saveConversationToDatabase($organization,$sessionId,$message,$answer,$userInfo,$locationInfo,null);
+        $this->writeDebugLog($conversation);
+        try {
+            // Do not overwrite an existing lead's business intent with a functional Qwen label.
+            $lead=Lead::where('organization_id',$organization->id)->where('session_id',$sessionId)->first();
+            if(!$lead) $this->upsertWidgetLead($organization->id,$sessionId,$userInfo,$locationInfo,null,$message,$sessionMetadata);
+            $this->appendToChatContextCache($sessionId,$message,$answer,(int)(($organization->settings['chat_history_ttl_hours']??null)?:24));
+            if($this->isUnansweredResponse($answer)) $this->logUnansweredQuestion($organization->id,$sessionId,$message,$answer,$request,$locationInfo,$sessionMetadata);
+            if($conversation) $this->handleEscalationIfNeeded($conversation,$message,$answer,null,$request,$sessionMetadata);
+        } catch (\Throwable $e) {
+            Log::warning('V2 post-response hook failed',['organization_id'=>$organization->id,'exception'=>get_class($e)]);
+        }
+        return $answer;
     }
 
     private function initStreamOutput(): void
@@ -6889,6 +7027,14 @@ class WidgetController
         return null;
     }
 
+    /** Global contract for all organizations: final answers must be GPT-composed. */
+    private function requiresFinalLlm(Organization $organization): bool
+    {
+        // Global platform contract: knowledge and prepared templates are evidence,
+        // never the user-facing answer. The final GPT generation step is required.
+        return true;
+    }
+
     private function getStatefulDirectAnswer(
         ?array $queryUnderstanding,
         Organization $organization,
@@ -6896,6 +7042,7 @@ class WidgetController
         array $guardrailCategories = [],
         array $approvedSensitive = []
     ): ?string {
+        if ($this->requiresFinalLlm($organization)) return null;
         if (!is_array($queryUnderstanding)
             || !($queryUnderstanding['_stateful_responses_api'] ?? false)
             || ($queryUnderstanding['conversation_answerability'] ?? null) !== 'sufficient'
@@ -6914,7 +7061,18 @@ class WidgetController
             return null;
         }
 
+        // GPT still interprets the query, but verified explicit contact requests are
+        // answered from structured data even when the stateful model skips retrieval.
+        if ($this->isContactQuery($message)
+            && app(OrganizationContactResolver::class)->requestedDepartmentFor($organization, $message) !== null) {
+            return $this->buildDeterministicContactQueryResponse($organization, $message);
+        }
+
         $answer = $this->normalizeAiResponse($answer);
+        $contactResolver = app(OrganizationContactResolver::class);
+        $departmentContact = $contactResolver->resolve($organization, $message);
+        $requestedDepartment = $contactResolver->requestedDepartmentFor($organization, $message);
+        $answer = $contactResolver->correctKnownPhone($answer, $organization, $departmentContact);
         // Social answers require no organization facts. Do not append contact details
         // to a pleasantry, but retain normal contact enforcement for factual responses.
         $isStandaloneSocialAnswer = !($queryUnderstanding['is_follow_up'] ?? false)
@@ -6922,8 +7080,8 @@ class WidgetController
         if (!$isStandaloneSocialAnswer) {
             $answer = $this->enforceOfficialContacts(
                 $answer,
-                $organization->contact_email ?? null,
-                $organization->contact_phone ?? null,
+                $departmentContact?->email ?? ($requestedDepartment === null ? ($organization->contact_email ?? null) : null),
+                $departmentContact?->phone ?? ($requestedDepartment === null ? ($organization->contact_phone ?? null) : null),
                 $organization->website ?? null,
                 []
             );
@@ -7548,6 +7706,22 @@ class WidgetController
         $phone = $organization->contact_phone ?? ($settings['contact_phone'] ?? null);
         $hours = trim((string) ($settings['business_hours'] ?? ''));
 
+        $resolver = app(OrganizationContactResolver::class);
+        $requestedDepartment = $resolver->requestedDepartmentFor($organization, $message);
+        if ($requestedDepartment !== null) {
+            $departmentContact = $resolver->resolve($organization, $message);
+            if ($departmentContact !== null) {
+                $scope = trim(implode(' / ', array_filter([$departmentContact->department, $departmentContact->designation])));
+                $campusLabel = $departmentContact->campus ? ' ('.$departmentContact->campus.')' : '';
+                return $scope.$campusLabel.' contact: '.implode(' | ', array_filter([
+                    $departmentContact->phone ? 'Phone: '.$departmentContact->phone : null,
+                    $departmentContact->email ? 'Email: '.$departmentContact->email : null,
+                ])).'.';
+            }
+            return 'We do not have a verified public direct contact for that department or campus. '
+                .'For assistance, the general office contact is: '.$this->buildContactResponse($email, $phone, $website);
+        }
+
         $contactFaqMatch = $this->getDeterministicContactFaqMatchResponse($searchResults, $organization, $message);
         if ($contactFaqMatch) {
             $contactFaqResponse = $this->verifiedFaqResponse($contactFaqMatch)
@@ -7557,7 +7731,8 @@ class WidgetController
                 $contactFaqResponse,
                 $email,
                 $phone,
-                $website
+                $website,
+                $this->contactEvidencePhones($contactFaqResponse)
             );
         }
 
@@ -8241,6 +8416,16 @@ class WidgetController
         return $analysis;
     }
 
+    private function hasSufficientConversationForNoRetrieval(?array $analysis): bool
+    {
+        return is_array($analysis)
+            && ($analysis['needs_retrieval'] ?? true) === false
+            && ($analysis['conversation_answerability'] ?? '') === 'sufficient'
+            && ($analysis['clarification_needed'] ?? false) === false
+            && ($analysis['search_targets'] ?? []) === ['none']
+            && trim((string) ($analysis['direct_answer'] ?? '')) !== '';
+    }
+
     private function queryUnderstandingAllowsKnowledgeRetrieval(?array $analysis): bool
     {
         if (!is_array($analysis) || !array_key_exists('search_targets', $analysis)) {
@@ -8288,6 +8473,9 @@ class WidgetController
             'entities' => $analysis['entities'] ?? [],
             'search_targets' => $analysis['search_targets'] ?? [],
             'route_analysis' => $this->mergeRouteAnalysisWithQueryUnderstanding([], $analysis),
+            'resolved_query' => $analysis['rewritten_query'] ?? null,
+            'is_follow_up' => $analysis['is_follow_up'] ?? false,
+            'clarification_needed' => $analysis['clarification_needed'] ?? false,
         ];
     }
 
@@ -8370,6 +8558,7 @@ class WidgetController
     private function queryUnderstandingSearchQuery(?array $analysis, string $fallback): string
     {
         $rewritten = trim((string) ($analysis['rewritten_query'] ?? ''));
+        if (($analysis['clarification_needed'] ?? false) === true) return $fallback;
 
         if ($rewritten !== '' && $this->rewriteDropsExplicitQueryFacets($fallback, $rewritten)) {
             return $fallback;
@@ -9201,10 +9390,14 @@ class WidgetController
         }
 
         // -- Contextual follow-up hints in system prompt -----------------------
-        if ($isLikelyShortReply && $lastAssistantAskedQuestion) {
+        $closingGuidance = $this->buildTurnSpecificClosingGuidance($message, $lastAssistant ?? '');
+        if ($closingGuidance !== '') {
+            $systemPrompt .= "\n" . $closingGuidance . "\n";
+        }
+        if ($closingGuidance === '' && $isLikelyShortReply && $lastAssistantAskedQuestion) {
             $systemPrompt .= "\nFOLLOW-UP MODE: The user's latest message is a short reply to your previous question. Use the conversation history to interpret it correctly.\n";
         }
-        if ($isRelatedFollowUp && $this->isAffirmativeFollowUp($message) && $lastAssistantAskedQuestion) {
+        if ($closingGuidance === '' && $isRelatedFollowUp && $this->isAffirmativeFollowUp($message) && $lastAssistantAskedQuestion) {
             $systemPrompt .= "\nAFFIRMATIVE CONTINUATION: The user accepted your previous follow-up question. Continue with one relevant detail from the option(s) you just offered, grounded in CURRENT CONTEXT. Do not reset the conversation or ask 'what would you like help with?'.\n";
         }
 
@@ -9901,13 +10094,17 @@ class WidgetController
         $maxVisibleTokens = max(300, min($maxCompletionTokens, (int) config('openai.widget_max_visible_tokens', 1200)));
         $minReasoningBuffer = max(512, min($maxCompletionTokens, (int) config('openai.widget_reasoning_buffer_min_tokens', 1200)));
         $visibleTokenBudget = max(80, min($maxVisibleTokens, $visibleTokenBudget));
+        $isGptSixFamily = str_starts_with($model, 'gpt-6');
         $isGptFiveFamily = str_starts_with($model, 'gpt-5');
         $isGptFiveFourFamily = str_starts_with($model, 'gpt-5.4');
         $isGptFiveOneFamily = str_starts_with($model, 'gpt-5.1');
 
         $reasoningEffort = null;
         $reasoningBuffer = 0;
-        if ($isGptFiveFourFamily) {
+        if ($isGptSixFamily) {
+            $reasoningEffort = 'low';
+            $reasoningBuffer = max($minReasoningBuffer, min(2400, $visibleTokenBudget * 3));
+        } elseif ($isGptFiveFourFamily) {
             $reasoningEffort = 'low';
             $reasoningBuffer = max($minReasoningBuffer, min(2400, $visibleTokenBudget * 3));
         } elseif ($isGptFiveOneFamily) {
@@ -11669,6 +11866,9 @@ class WidgetController
             $organization->website ?: config('app.url')
         );
 
+        $directoryContext = app(OrganizationContactResolver::class)->directoryContext($organization);
+        $contact .= $directoryContext !== '' ? "\n".$directoryContext : '';
+
         return "CONTEXT RELEVANCE CHECK: Before answering, spend a small amount of private reasoning to decide whether CURRENT CONTEXT actually answers the user's original question or whether the answer is already safely available from the prior conversation. Never reveal chain-of-thought or mention this check. If CURRENT CONTEXT is directly relevant, use it. If prior conversation already contains enough verified information for a follow-up, use that safely without inventing new facts. If context is only partially relevant, answer only the supported part and clearly say what is not available. If context is not relevant, reject it even if retrieval score is high. You may answer without CURRENT CONTEXT only for simple conversational messages and safe, non-sensitive general guidance that does not depend on organization-specific facts, pricing, schedules, inventory, admissions decisions, or other external records. For shipping, delivery, returns, refunds, exchanges, warranty, cancellation, or support questions with no verified organization-specific context, give brief general guidance only if clearly labeled as general and never present it as this organization's policy. Never state a specific timeline, fee, eligibility decision, promise, or guarantee unless explicitly present in CURRENT CONTEXT or prior verified conversation. For any factual query not supported by CURRENT CONTEXT or prior verified conversation, respond: 'We don't have enough information about your query right now.' Then provide official contact details. Official contact details: {$contact}";
     }
 
@@ -11685,7 +11885,8 @@ class WidgetController
         string $context,
         string $answer,
         array $routeAnalysis,
-        string $sessionId
+        string $sessionId,
+        string $phoneEvidence = ''
     ): array {
         $safeFallback = $this->buildLowConfidenceContactFallbackResponse(
             $organization,
@@ -11699,7 +11900,8 @@ class WidgetController
             $answer,
             $safeFallback,
             $organization,
-            $sessionId
+            $sessionId,
+            $this->getConversationHistoryForUnderstanding($organization, $sessionId)
         );
 
         $this->mergeDebugExtra([
@@ -11727,9 +11929,11 @@ class WidgetController
         // This covers both streaming and non-streaming widget paths.
         $validatedResponse = $this->validateOfficialContactClaims(
             (string) ($validation['response'] ?? ''),
-            $organization
+            $organization,
+            $message,
+            $phoneEvidence
         );
-        $validation['response'] = $validatedResponse;
+        $validation['response'] = $this->ensureValidResponseUtf8($validatedResponse, (string) ($validation['response'] ?? ''), 'contact_validation');
 
         return $validation;
     }
@@ -11738,17 +11942,28 @@ class WidgetController
      * Guard only explicit organization-contact claims. Never rewrite customer
      * addresses, order identifiers, tracking URLs, or third-party contact data.
      */
-    private function validateOfficialContactClaims(string $answer, Organization $organization): string
+    private function validateOfficialContactClaims(string $answer, Organization $organization, ?string $question = null, string $phoneEvidence = ''): string
     {
         $settings = is_array($organization->settings ?? null) ? $organization->settings : [];
         $email = trim((string) ($organization->contact_email ?? ($settings['contact_email'] ?? '')));
         $phone = trim((string) ($organization->contact_phone ?? ($settings['contact_phone'] ?? '')));
+        $resolver = app(OrganizationContactResolver::class);
+        $contact = $question !== null ? $resolver->resolve($organization, $question) : null;
+        if ($contact !== null) {
+            $phone = $contact->phone ?: '';
+            $email = $contact->email ?: '';
+        }
+        $trustedPhones = $this->contactEvidencePhones($phoneEvidence);
+        if ($organization->exists) {
+            $trustedPhones = array_merge($trustedPhones, $this->extractPhoneNumbersFromText($resolver->directoryContext($organization)));
+        }
+        $trustedPhones[] = (string) $organization->contact_phone;
         $website = trim((string) ($organization->website ?? ''));
         $changes = 0;
 
         // Only contact-labelled fields and explicit support/contact instructions.
         // We intentionally do not replace arbitrary addresses embedded in prose.
-        $lines = preg_split('/\R/', $answer) ?: [$answer];
+        $lines = preg_split('/\R/u', $answer) ?: [$answer];
         foreach ($lines as &$line) {
             $original = $line;
             $isContactField = (bool) preg_match('/^\s*(?:[-*]\s*)?(?:\*\*)?(?:support\s+|customer\s+(?:service|support)\s+|official\s+)?(?:email|e-mail|phone|telephone|tel|call|contact\s+(?:email|number|phone)|website|web\s*site)\s*(?:\*\*)?\s*:/i', $line);
@@ -11761,19 +11976,7 @@ class WidgetController
                 return $email !== '' ? $email : '[contact email unavailable]';
             }, $line) ?? $line;
 
-            // Only match numbers in a contact field, or adjacent to a phone/call label.
-            // Avoid replacing order numbers and prices in a mixed-content paragraph.
-            if ($phone !== '') {
-                if ($isContactField && preg_match('/\b(?:phone|telephone|tel|call|contact\s+(?:number|phone))\b/i', $line)) {
-                    $line = preg_replace_callback('/(?<![\w.])\+?\d[\d() .-]{5,}\d(?![\w])/', static function ($m) use ($phone) {
-                        return strlen(preg_replace('/\D/', '', $m[0])) >= 7 ? $phone : $m[0];
-                    }, $line) ?? $line;
-                } elseif ($isContactInstruction && preg_match('/\b(?:call|phone|telephone|tel)\b/i', $line)) {
-                    $line = preg_replace_callback('/(?<![\w.])\+?\d[\d() .-]{5,}\d(?![\w])/', static function ($m) use ($phone) {
-                        return strlen(preg_replace('/\D/', '', $m[0])) >= 7 ? $phone : $m[0];
-                    }, $line) ?? $line;
-                }
-            }
+            $line = $this->validatePhoneContactLists($line, $phone, $trustedPhones);
 
             // Never rewrite shipment/tracking URLs. Only an explicitly labeled business website.
             if ($website !== '' && $isContactField && preg_match('/\b(?:website|web\s*site)\b/i', $line)) {
@@ -11810,6 +12013,8 @@ class WidgetController
             $phone !== '' ? 'Official phone: ' . $phone : null,
         ]);
 
+        $directoryContext = app(OrganizationContactResolver::class)->directoryContext($organization);
+        if ($directoryContext !== '') $profile[] = $directoryContext;
         $parts = ["VERIFIED ORGANIZATION PROFILE:\n" . implode("\n", $profile)];
         if (trim($knowledgeContext) !== '') {
             $parts[] = "VERIFIED KNOWLEDGE CONTEXT:\n" . trim($knowledgeContext);
@@ -11962,6 +12167,43 @@ class WidgetController
         return mb_strlen($firstName) >= 2 && mb_strlen($firstName) <= 35
             && preg_match('/^[\\p{L}][\\p{L}\\p{M}\\x{2019}\\x{0027}.-]*$/u', $firstName)
             ? $firstName : '';
+    }
+
+    /**
+     * Turn-specific guidance takes precedence over generic routing hints.
+     * A question mark inside a quoted example is not an invitation to continue.
+     */
+    private function buildTurnSpecificClosingGuidance(string $message, string $lastAssistant): string
+    {
+        if (trim($lastAssistant) === '' || str_contains($message, '?')) {
+            return '';
+        }
+        $neutral = $this->isNeutralAcknowledgementClosing($message);
+        $gratitude = $this->isGratitudeClosing($message);
+        if (!$neutral && !$gratitude) {
+            return '';
+        }
+        // Preserve genuine short answers to an explicit question, including
+        // consent or confirmation. Pure gratitude can still close a thread.
+        if (!$gratitude && str_ends_with(trim(strip_tags($lastAssistant)), '?')) {
+            return '';
+        }
+        return 'CURRENT TURN OVERRIDE: The latest visitor message is a standalone acknowledgement, not a request to continue. '
+            . 'Any generic follow-up intent, prior example question, pending optional offer or retrieved context must not restart the subject. '
+            . 'Compose only one brief natural acknowledgement in the visitor language; no repeated facts, contact details, advice, new questions or invitations. '
+            . 'If an output envelope is requested, set follow_up to null and keep the required format.';
+    }
+
+    private function buildConversationalClosingInstruction(): string
+    {
+        return 'CONVERSATION CONTINUITY: Interpret brief replies using the immediately preceding exchange. '
+            . 'A standalone acknowledgement such as okay, understood, or got it, after an answer normally needs only a brief courteous closing, with no repeated facts or follow-up question. '
+            . 'A clear acceptance such as yes to an explicit offer or question should continue that specific thread rather than restart it. '
+            . 'If a brief reply actually contains a new request, answer that request. Never force a conversation to continue merely to keep the visitor engaged. '
+            . 'For reports about a previous phone call or contact attempt, interpret the visitor as describing the outcome first; do not assume they want a script. '
+            . 'If they explicitly request wording, give one short example, not multiple scripts, unless requested. '
+            . 'If the outcome is ambiguous, ask one necessary clarification or give a brief conditional next step. '
+            . 'Do not repeat previously supplied contacts or offer unrelated follow-up help unless requested or necessary.';
     }
 
     private function buildWidgetPersonalizationInstruction(array $userInfo): string
@@ -12668,6 +12910,25 @@ class WidgetController
             '/^(?:(?:ok|okay|okk|okkk|alright|all right|great|cool|fine|yes)\s+)?(?:thanks|thank you|thankyou|thank u|thanku|thx|ty)(?:\s+(?:so much|a lot|very much|for your help|for the help|bye|goodbye|have a good day))?$/u',
             $clean
         ) || (bool) preg_match('/^(?:(?:ok|okay)\s+)?(?:ଧନ୍ୟବାଦ|ଧନୈବାଦ|धन्यवाद|शुक्रिया)(?:\s+नमस्ते)?$/u', $clean);
+    }
+
+    /**
+     * A standalone acknowledgement accepts the information already supplied;
+     * unlike "yes", it should not turn an optional follow-up into a new question.
+     */
+    private function isNeutralAcknowledgementClosing(?string $message): bool
+    {
+        if (!is_string($message)) {
+            return false;
+        }
+
+        $clean = mb_strtolower(trim(strip_tags($message)));
+        if (str_contains($clean, '?')) {
+            return false;
+        }
+        $clean = trim((string) preg_replace('/[\p{P}\p{Z}\s]+$/u', '', $clean));
+        return in_array($clean, ['ok', 'okay', 'k', 'kk', 'okk', 'okkk', 'got it',
+            'alright', 'all right', 'fine', 'cool'], true);
     }
 
     private function isMinimalAcknowledgementMessage(?string $message): bool
@@ -14580,9 +14841,36 @@ class WidgetController
     /**
      * Ensure model output is plain text without HTML tags; keep URLs intact for client linkify.
      */
+    private function ensureValidResponseUtf8(string $text, string $previous = '', string $stage = 'delivery'): string
+    {
+        if (mb_check_encoding($text, 'UTF-8')) {
+            return $text;
+        }
+        Log::warning('Widget invalid UTF-8 response repaired', ['stage' => $stage]);
+        return $previous !== '' && mb_check_encoding($previous, 'UTF-8')
+            ? $previous
+            : mb_scrub($text, 'UTF-8');
+    }
+
     private function normalizeAiResponse(string $text): string
     {
         if ($text === '') return '';
+        $original = $this->ensureValidResponseUtf8($text, '', 'normalization_input');
+        $text = $original;
+        // If GPT provides named prose fields instead of a plain chat paragraph,
+        // display the wording GPT supplied, not the JSON serialization.
+        $parsed = json_decode(trim($text), true);
+        if (is_array($parsed) && !array_is_list($parsed)) {
+            $primary = trim((string) ($parsed['response'] ?? $parsed['answer'] ?? ''));
+            if ($primary !== '') {
+                $parts = [$primary];
+                foreach (['next_steps', 'note'] as $field) {
+                    $value = $parsed[$field] ?? null;
+                    if (is_string($value) && trim($value) !== '') $parts[] = trim($value);
+                }
+                $text = implode("\n\n", $parts);
+            }
+        }
         $text = $this->normalizeEscapedUrlSlashes($text);
         // First convert any anchor tags to "text (url)" or URL
         $text = $this->htmlToPlainWithLinks($text);
@@ -14610,16 +14898,16 @@ class WidgetController
         // Collapsing \n breaks formatted order/product responses into a single unreadable line.
         $text = str_replace(["\r\n", "\r"], "\n", $text);
         $text = str_replace("\t", ' ', $text);
-        $text = preg_replace('/[^\S\n]+/', ' ', $text); // collapse spaces/tabs, keep \n
+        $text = preg_replace('/[^\S\n]+/u', ' ', $text) ?? $text; // collapse spaces/tabs, keep \n
         $text = preg_replace('/\n{3,}/', "\n\n", $text); // collapse 3+ newlines to 2
         // Ensure bold field labels (e.g. **Status:**, **Carrier:**) each start on their own line.
         // The LLM sometimes omits the newline between a field value and the next label.
-        $text = preg_replace('/([^\n])\*\*([A-Z][^*\n]{1,30}):\*\*/', "$1\n**$2:**", $text);
+        $text = preg_replace('/([^\n])\*\*([A-Z][^*\n]{1,30}):\*\*/u', "$1\n**$2:**", $text);
         $text = $this->stripInternalEnvelopeMetadata($text);
         $text = $this->stripUnsupportedAlternativeContextOffer($text);
         $text = $this->stripUserFacingInternalDecisionLanguage($text);
         $text = $this->normalizePricingPlanResponseText($text);
-        return trim($text);
+        return trim($this->ensureValidResponseUtf8($text, $original, 'normalization_output'));
     }
 
     private function normalizeStoredWidgetMessage(string $message, string $senderType): string
@@ -15845,10 +16133,64 @@ class WidgetController
         }
     }
 
+
+    /** Extract numbers only from contact-labelled knowledge lines, not arbitrary numeric data. */
+    private function contactEvidencePhones(string $evidence): array
+    {
+        $phones = [];
+        foreach (preg_split('/\R/u', $evidence) ?: [] as $line) {
+            if (preg_match('/\b(?:phone|telephone|tel|call|contact|mobile|whatsapp|reach|helpline)\b/i', $line)) {
+                $phones = array_merge($phones, $this->extractPhoneNumbersFromText($line));
+            }
+        }
+        return array_values(array_unique($phones));
+    }
+
+    /** Preserve supported contacts; discard unsupported alternatives without relabelling them. */
+    private function validatePhoneContactLists(string $text, ?string $officialPhone, array $trustedPhones): string
+    {
+        $key = static fn ($value) => preg_replace('/\D+/', '', (string) $value);
+        $allowed = [];
+        foreach (array_merge([$officialPhone], $trustedPhones) as $value) {
+            $digits = $key($value);
+            if (strlen($digits) >= 7) $allowed[$digits] = true;
+        }
+        // Infer Indian local/international equivalence only from explicit +91 profile.
+        $india = preg_match('/^\s*\+91/', (string) $officialPhone) === 1;
+        $canonical = static function ($value) use ($key, $india) {
+            $digits = $key($value);
+            return $india && strlen($digits) === 12 && str_starts_with($digits, '91')
+                ? substr($digits, 2) : $digits;
+        };
+        $allowed = array_fill_keys(array_map($canonical, array_keys($allowed)), true);
+        $number = '(?:\*\*)?\+?\d(?:[ ()-]*\d){6,14}(?:\*\*)?';
+        $separator = '[ \t]*(?:,|/|\bor\b|\band\b)[ \t]*';
+        $pattern = '~(?<label>\b(?:call|phone|telephone|tel|contact(?:\s+(?:number|phone))?|mobile|whatsapp|helpline)\b[ \t]*(?:\*\*)?[ \t]*:?[ \t]*)(?<list>'.$number.'(?:'.$separator.$number.')*)(?![\d\w])~iu';
+        return preg_replace_callback($pattern, static function ($match) use ($number, $allowed, $canonical, $officialPhone) {
+            preg_match_all('~'.$number.'~u', $match['list'], $matches);
+            $seen = [];
+            $kept = [];
+            $changed = false;
+            foreach ($matches[0] as $candidate) {
+                $id = $canonical($candidate);
+                if (!isset($allowed[$id]) || isset($seen[$id])) {
+                    $changed = true;
+                    continue;
+                }
+                $seen[$id] = true;
+                $kept[] = $candidate;
+            }
+            if (!$changed) return $match[0];
+            if ($kept !== []) return $match['label'].implode(' or ', $kept);
+            return $match['label'].($officialPhone
+                ? '[number not verified; general/verified contact: '.$officialPhone.']'
+                : '[number not verified]');
+        }, $text) ?? $text;
+    }
+
     /**
      * Post-process AI output to prevent fabricated contact details.
-     * - If official email/phone are provided, replace any found with the official ones.
-     * - If not provided, remove any email/phone-like strings and point to website.
+     * Phone claims are checked against the official number and trusted retrieved evidence.
      */
     private function enforceOfficialContacts(
         string $text,
@@ -15882,50 +16224,9 @@ class WidgetController
                 $out = preg_replace($emailPattern, '', $out) ?? $out;
             }
 
-            // Phone normalization: replace any plausible phone number with official when provided,
-            // otherwise remove them. Avoid lookbehind: detect context by capturing groups.
-            // Conservative phone pattern: starts with optional +, then digits with optional separators, min total digits >= 7
-            $phonePattern = '/\+?[\d][\d\s\-\(\)]{6,}/';
-
-            $phoneMatches = [];
-            preg_match_all($phonePattern, $out, $phoneMatches);
-            $distinctPhoneNumbers = [];
-            foreach (($phoneMatches[0] ?? []) as $phoneMatch) {
-                $digits = preg_replace('/\D+/', '', (string) $phoneMatch);
-                if (strlen($digits) >= 7) {
-                    $distinctPhoneNumbers[$digits] = true;
-                }
-            }
-            $hasStructuredMultiplePhones = count($distinctPhoneNumbers) > 1;
-            $trustedPhoneDigits = array_fill_keys(array_values(array_filter(array_map(
-                static fn ($phone) => preg_replace('/\D+/', '', (string) $phone),
-                $trustedPhoneNumbers
-            ))), true);
-
-            if (!empty($officialPhone) && !$hasStructuredMultiplePhones) {
-                $out = preg_replace_callback($phonePattern, function ($m) use ($officialPhone, $trustedPhoneDigits) {
-                    // Keep if it's clearly not a phone (e.g., numbers with letters), else replace
-                    $candidate = trim($m[0]);
-                    // Count digits to avoid replacing long IDs with too few digits
-                    $digits = preg_replace('/\D+/', '', $candidate);
-                    if (isset($trustedPhoneDigits[$digits])) {
-                        return $candidate;
-                    }
-
-                    return strlen($digits) >= 7 ? $officialPhone : $candidate;
-                }, $out) ?? $out;
-            } else {
-                if (empty($officialPhone)) {
-                    $out = preg_replace_callback($phonePattern, function($m) {
-                        $candidate = trim($m[0]);
-                        $digits = preg_replace('/\D+/', '', $candidate);
-                        return strlen($digits) >= 7 ? '' : $candidate;
-                    }, $out) ?? $out;
-                }
-            }
+            $out = $this->validatePhoneContactLists($out, $officialPhone, $trustedPhoneNumbers);
 
             // Clean up extra spaces/commas left by removals
-            $out = preg_replace('/\s{2,}/', ' ', $out) ?? $out;
             $out = preg_replace('/(?<=\d)(or|and)(?=\s+[A-Z])/i', ' $1', $out) ?? $out;
             $out = preg_replace('/\s+([,;.])/', '$1', $out) ?? $out;
             $out = trim($out);
@@ -16579,7 +16880,7 @@ class WidgetController
                 ? \Carbon\Carbon::createFromTimestampMs((int) round($_SERVER['REQUEST_TIME_FLOAT'] * 1000))->setTimezone(config('app.timezone', 'UTC'))
                 : now();
 
-            ChatMessage::create([
+            $savedUserMessage = ChatMessage::create([
                 'conversation_id' => $conversation->id,
                 'sender_type' => 'user',
                 'sender_name' => $userInfo['name'] ?? 'Visitor',
@@ -16597,7 +16898,7 @@ class WidgetController
 
             // Save AI response
             $assistantName = $organization->settings['assistant_display_name'] ?? 'AI Assistant';
-            ChatMessage::create([
+            $savedAiMessage = ChatMessage::create([
                 'conversation_id' => $conversation->id,
                 'sender_type' => 'ai',
                 'sender_name' => $assistantName,
@@ -16612,6 +16913,11 @@ class WidgetController
                     'one_call_envelope_state' => $structuredFollowUpState,
                 ]
             ]);
+
+            $this->savedWidgetTurnTimes = [
+                'user_sent_at' => $savedUserMessage->sent_at->toISOString(),
+                'assistant_sent_at' => $savedAiMessage->sent_at->toISOString(),
+            ];
 
             // Optional email notification for each interaction (user + AI)
             $this->sendChatInteractionNotification($organization, $conversation, $userMessage, $aiResponse, $userInfo, $locationInfo);

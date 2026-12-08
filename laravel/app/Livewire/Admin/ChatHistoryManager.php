@@ -8,6 +8,7 @@ use App\Models\ChatConversation;
 use App\Models\ChatMessage;
 use App\Models\LlmDebugLog;
 use App\Models\Organization;
+use App\Models\TokenUsageLog;
 use App\Services\ChatConversationCleanupService;
 use Illuminate\Support\Facades\Auth;
 
@@ -158,6 +159,28 @@ class ChatHistoryManager extends Component
         session()->flash('success', $visitorNotificationService->successMessage($visitorNotification));
     }
 
+    public function blockVisitor(int $conversationId, bool $includeIp = false): void
+    {
+        $conversation = ChatConversation::findOrFail($conversationId);
+        $service = app(\App\Services\WidgetVisitorBlockService::class);
+        $service->blockConversation((int) $conversation->organization_id, (string) $conversation->conversation_id, Auth::id(), $includeIp);
+        session()->flash('success', $includeIp ? 'Visitor session and available IP source blocked.' : 'Visitor session blocked.');
+    }
+
+    public function unblockVisitor(int $conversationId): void
+    {
+        $conversation = ChatConversation::findOrFail($conversationId);
+        app(\App\Services\WidgetVisitorBlockService::class)->unblockConversation((int) $conversation->organization_id, (string) $conversation->conversation_id);
+        session()->flash('success', 'Visitor session unblocked. Any separate IP block remains active.');
+    }
+
+    public function unblockVisitorIp(int $conversationId): void
+    {
+        $conversation = ChatConversation::findOrFail($conversationId);
+        app(\App\Services\WidgetVisitorBlockService::class)->unblockIpForConversation((int) $conversation->organization_id, (string) $conversation->conversation_id);
+        session()->flash('success', 'Visitor IP block removed.');
+    }
+
     public function deleteConversation(int $conversationId)
     {
         $conversation = ChatConversation::with('organization')->find($conversationId);
@@ -192,6 +215,17 @@ class ChatHistoryManager extends Component
         }
     }
 
+    private function conversationUsage(array $conversations): array
+    {
+        $pairs=collect($conversations)->filter(fn($c)=>$c && (int)$c->organization_id>0 && (string)$c->conversation_id!=='');
+        if($pairs->isEmpty()) return [];
+        $rows=TokenUsageLog::query()->where(function($q) use($pairs){
+            foreach($pairs as $c) $q->orWhere(fn($p)=>$p->where('organization_id',$c->organization_id)->where('session_id',$c->conversation_id));
+        })->selectRaw('organization_id, session_id, COUNT(*) AS log_count, SUM(tokens_used) AS total_tokens, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) AS incomplete_breakdown, SUM(CASE WHEN usage_is_estimated = 1 THEN 1 ELSE 0 END) AS estimated_count')
+          ->groupBy('organization_id','session_id')->get();
+        return $rows->keyBy(fn($r)=>$r->organization_id.':'.$r->session_id)->map(fn($r)=>$r->toArray())->all();
+    }
+
     public function render()
     {
         $query = ChatConversation::with(['organization','messages']);
@@ -218,8 +252,9 @@ class ChatHistoryManager extends Component
 
         $conversations = $query->orderByDesc('created_at')->paginate(15);
         $organizations = Organization::orderBy('name')->get();
+        $usageByConversation=$this->conversationUsage(array_merge($conversations->items(),[$this->modalConversation]));
 
-        return view('livewire.admin.chat-history-manager', compact('conversations','organizations'))
+        return view('livewire.admin.chat-history-manager', compact('conversations','organizations','usageByConversation'))
             ->layout('layouts.admin');
     }
 }
