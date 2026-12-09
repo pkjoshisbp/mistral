@@ -296,6 +296,11 @@ document.addEventListener('DOMContentLoaded', function () {
                             'faq_item_id' => data_get($extra, 'faq_item_id'),
                             'faq_title' => data_get($extra, 'faq_title'),
                             'top_matches' => $topMatches,
+                            'qwen_advice' => data_get($extra, 'local_advice'),
+                            'qwen_elapsed_ms' => data_get($extra, 'local_elapsed_ms'),
+                            'supervisor' => data_get($extra, 'supervisor'),
+                            'retrieval_trace' => data_get($extra, 'retrieval_trace'),
+                            'alias_observation' => data_get($extra, 'alias_observation'),
                             'previous_query' => data_get($extra, 'previous_query'),
                             'previous_response_path' => data_get($extra, 'previous_response_path'),
                             'previous_faq_id' => data_get($extra, 'previous_faq_id'),
@@ -482,6 +487,34 @@ document.addEventListener('DOMContentLoaded', function () {
                                 </div>
                             </div>
                         </div>
+
+                        @if(is_array(data_get($extra, 'local_advice')))
+                            <div class="mt-2 p-2 border rounded small">
+                                <div class="font-weight-bold mb-1">Qwen — conversational classification (advisory)</div>
+                                <div><strong>Classification:</strong> {{ data_get($extra, 'local_advice.classification') ?? 'Unavailable' }}</div>
+                                <div><strong>Route:</strong> {{ data_get($extra, 'local_advice.route') ?? '—' }}</div>
+                                <div><strong>Model confidence (uncalibrated):</strong> {{ is_numeric(data_get($extra, 'local_advice.confidence')) ? number_format((float) data_get($extra, 'local_advice.confidence') * 100, 2).'%' : '—' }}</div>
+                                <div><strong>Model version:</strong> {{ data_get($extra, 'local_advice.model_version') ?? '—' }}</div>
+                                <div><strong>Local elapsed time:</strong> {{ data_get($extra, 'local_elapsed_ms') ?? '—' }} ms</div>
+                                <div><strong>GPT requested retrieval:</strong> {{ data_get($extra, 'supervisor.gpt_requested_retrieval') ? 'Yes' : 'No' }}</div>
+                                <div><strong>Retrieval override:</strong> {{ data_get($extra, 'supervisor.retrieval_override') ? 'Yes' : 'No' }}</div>
+                                @if(!empty(data_get($extra, 'retrieval_trace')))
+                                    <div class="mt-1"><strong>Retrieval trace:</strong></div>
+                                    <pre class="small mb-0" style="white-space: pre-wrap">{{ json_encode(data_get($extra, 'retrieval_trace'), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) }}</pre>
+                                @endif
+                            </div>
+                        @endif
+
+                        @if(is_array(data_get($extra, 'alias_observation')))
+                            <div class="mt-2 p-2 border rounded small">
+                                <div class="font-weight-bold mb-1">BGE query aliases — offline observation only</div>
+                                <div class="text-muted">Original and alias scores measure different similarities; neither is a relevance probability. Live ranking is unchanged.</div>
+                                <div><strong>Original candidates:</strong></div>
+                                <pre class="small mb-1" style="white-space: pre-wrap">{{ json_encode(data_get($extra, 'alias_observation.original_candidates', []), JSON_PRETTY_PRINT) }}</pre>
+                                <div><strong>Alias candidates:</strong></div>
+                                <pre class="small mb-0" style="white-space: pre-wrap">{{ json_encode(data_get($extra, 'alias_observation.alias_candidates', []), JSON_PRETTY_PRINT) }}</pre>
+                            </div>
+                        @endif
 
                         @if(!empty(data_get($extra, 'attempts', [])))
                             <div class="mt-2">
