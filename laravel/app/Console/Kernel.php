@@ -28,6 +28,7 @@ class Kernel extends ConsoleKernel
         $schedule->command('credits:scan-expiry --days=7')->dailyAt('01:30')->withoutOverlapping();
         $schedule->command('credits:scan-thresholds')->dailyAt('08:30')->withoutOverlapping();
         $schedule->command('ai-quality:scan --hours=24')->dailyAt('07:30')->withoutOverlapping();
+        $schedule->command('ai-qwen:observe --limit=10')->everyFiveMinutes()->withoutOverlapping(10)->runInBackground();
         $schedule->command('vastai:check-connectivity')->everyFiveMinutes()->withoutOverlapping();
         $schedule->command('debug-logs:prune --days=15')->dailyAt('03:00')->withoutOverlapping();
         $schedule->command('shopify:offline-tokens refresh')->dailyAt('04:15')->withoutOverlapping();

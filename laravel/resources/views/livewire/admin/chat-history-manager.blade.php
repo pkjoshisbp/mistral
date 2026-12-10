@@ -298,9 +298,13 @@ document.addEventListener('DOMContentLoaded', function () {
                             'top_matches' => $topMatches,
                             'qwen_advice' => data_get($extra, 'local_advice'),
                             'qwen_elapsed_ms' => data_get($extra, 'local_elapsed_ms'),
+                            'classifier_diagnostics' => data_get($extra, 'classifier_diagnostics'),
+                            'gpt_elapsed_ms' => data_get($extra, 'gpt_elapsed_ms'),
+                            'v2_response_validation' => data_get($extra, 'v2_response_validation'),
                             'supervisor' => data_get($extra, 'supervisor'),
                             'retrieval_trace' => data_get($extra, 'retrieval_trace'),
                             'alias_observation' => data_get($extra, 'alias_observation'),
+                            'qwen_shadow' => data_get($extra, 'qwen_shadow'),
                             'previous_query' => data_get($extra, 'previous_query'),
                             'previous_response_path' => data_get($extra, 'previous_response_path'),
                             'previous_faq_id' => data_get($extra, 'previous_faq_id'),
@@ -364,6 +368,9 @@ document.addEventListener('DOMContentLoaded', function () {
                             </div>
                         @endif
 
+                        @if(($log['response_path'] ?? '') === 'conversation_v2_live')
+                            @include('livewire.admin.partials.v2-debug', ['log' => $log, 'extra' => $extra])
+                        @else
                         <div class="row">
                             {{-- Intent --}}
                             <div class="col-12 col-md-4 mb-2">
@@ -503,6 +510,18 @@ document.addEventListener('DOMContentLoaded', function () {
                                     <pre class="small mb-0" style="white-space: pre-wrap">{{ json_encode(data_get($extra, 'retrieval_trace'), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) }}</pre>
                                 @endif
                             </div>
+                        @endif
+
+                        @endif {{-- Legacy debug layout --}}
+
+                        @if(is_array(data_get($extra, 'qwen_shadow')))
+                            <div class="mt-2 p-2 border rounded small">
+                                <div class="font-weight-bold mb-1">Qwen hybrid — offline observation only</div>
+                                <div class="text-muted">Prediction recorded after response; live routing unchanged. Agreement is not an accuracy label.</div>
+                                <pre class="small mb-0" style="white-space: pre-wrap">{{ json_encode(data_get($extra, 'qwen_shadow'), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) }}</pre>
+                            </div>
+                        @elseif(is_array(data_get($extra, 'qwen_shadow_input')))
+                            <div class="small text-muted mt-2">Qwen hybrid observation pending</div>
                         @endif
 
                         @if(is_array(data_get($extra, 'alias_observation')))

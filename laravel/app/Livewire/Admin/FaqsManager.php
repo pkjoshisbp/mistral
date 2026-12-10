@@ -15,6 +15,7 @@ class FaqsManager extends Component
     use WithFileUploads;
     public $selectedOrganization = '';
     public $search = '';
+    protected $queryString = ['selectedOrganization'=>['except'=>''], 'search'=>['except'=>'']];
     public $showForm = false;
     public $editingId = null;
 
@@ -104,9 +105,12 @@ class FaqsManager extends Component
         $q = OrganizationFaq::query()->with('organization')->orderBy('sort_order')->orderByDesc('id');
         if ($this->selectedOrganization) $q->where('organization_id', $this->selectedOrganization);
         
-        if ($this->search) {
-            $q->where(function($query) {
-                $search = '%' . $this->search . '%';
+        $term = trim((string) $this->search);
+        if (preg_match('/^(?:faq[_ -]|#)?([0-9]{1,18})$/i', $term, $matches)) {
+            $q->where('id', $matches[1]);
+        } elseif ($term !== '') {
+            $q->where(function($query) use ($term) {
+                $search = '%' . $term . '%';
                 $query->where('question', 'like', $search)
                       ->orWhere('answer', 'like', $search)
                       ->orWhere('category', 'like', $search)

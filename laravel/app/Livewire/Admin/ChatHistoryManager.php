@@ -78,6 +78,30 @@ class ChatHistoryManager extends Component
             ->orderByDesc('created_at')
             ->get()
             ->toArray();
+        foreach ($this->debugLogs as &$log) {
+            $orgId = (int) ($log['organization_id'] ?? 0);
+            $ids = ['faq'=>[], 'data'=>[]];
+            foreach (data_get($log, 'extra.retrieval_trace', []) ?? [] as $step) {
+                foreach (array_merge($step['selected_candidates'] ?? [], $step['remaining_candidates'] ?? []) as $candidate) {
+                    if (preg_match('/^(faq|info|service|product)_([0-9]{1,18})$/', (string) ($candidate['source_id'] ?? ''), $m)) {
+                        $ids[$m[1] === 'faq' ? 'faq' : 'data'][] = $m[2];
+                    }
+                }
+            }
+            $sources = [];
+            foreach (\App\Models\OrganizationFaq::where('organization_id', $orgId)->whereIn('id', $ids['faq'])->get(['id','question']) as $faq) {
+                $sources['faq_'.$faq->id] = ['title'=>$faq->question,'type'=>'FAQ','origin'=>'FAQs','url'=>route('admin.faqs',['selectedOrganization'=>$orgId,'search'=>'faq_'.$faq->id])];
+            }
+            foreach (\App\Models\OrganizationData::where('organization_id', $orgId)->whereIn('id', $ids['data'])->get(['id','name','type','metadata','content']) as $data) {
+                $imported = data_get($data->metadata,'source') === 'csv_import';
+                $prefix = match($data->type) {'service'=>'service','product'=>'product',default=>'info'};
+                $source = ['title'=>$data->name,'type'=>ucfirst($data->type),'origin'=>$imported ? 'CSV Import' : ucfirst($data->type),'file'=>data_get($data->metadata,'source_file'),'url'=>null];
+                if ($data->type === 'info' || ($imported && data_get($data->metadata,'qdrant_type') === 'info')) $source['url'] = route('admin.general-info',['selectedOrganization'=>$orgId,'search'=>'info_'.$data->id]);
+                $sources[$prefix.'_'.$data->id] = $source;
+            }
+            $log['source_lookup'] = $sources;
+        }
+        unset($log);
         $this->dispatch('show-debug-modal');
     }
 

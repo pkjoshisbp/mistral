@@ -11,6 +11,8 @@ use Illuminate\Support\Facades\Log;
 class GeneralInfoManager extends Component
 {
     public $selectedOrganization = '';
+    public $search = '';
+    protected $queryString = ['selectedOrganization'=>['except'=>''], 'search'=>['except'=>'']];
     public $showForm = false;
     public $editingId = null;
 
@@ -34,9 +36,30 @@ class GeneralInfoManager extends Component
 
     public function getInfosProperty()
     {
-        $q = OrganizationData::where('type', 'info')->with('organization')->orderByDesc('id');
-        if ($this->selectedOrganization) $q->where('organization_id', $this->selectedOrganization);
+        if (!$this->selectedOrganization) return collect();
+        $q = OrganizationData::where('organization_id', $this->selectedOrganization)
+            ->where(function ($query) {
+                $query->where('type', 'info')->orWhere(function ($import) {
+                    $import->where('metadata->source', 'csv_import')
+                        ->where('metadata->qdrant_type', 'info')->whereNull('metadata->is_config');
+                });
+            })->orderByDesc('id');
+        $term = trim((string) $this->search);
+        if (preg_match('/^(?:info[_ -]|#)?([0-9]{1,18})$/i', $term, $matches)) {
+            $q->where('id', $matches[1]);
+        } elseif ($term !== '') {
+            $q->where(function($query) use ($term) {
+                $query->where('name','like','%'.$term.'%')->orWhere('description','like','%'.$term.'%');
+            });
+        }
         return $q->get();
+    }
+
+    public function updatedSelectedOrganization()
+    {
+        $this->search = '';
+        $this->resetForm();
+        $this->showForm = false;
     }
 
     public function resetForm()
@@ -73,7 +96,7 @@ class GeneralInfoManager extends Component
                 ];
             }
             
-            $result = $aiService->storeDataToQdrant($organizationSlug, 'general_info', $items);
+            $result = $aiService->storeDataToQdrant($organizationSlug, 'info', $items);
             
             if ($result && $result['success'] && $result['successful_stores'] > 0) {
                 Log::info('>>> Admin GeneralInfoManager sync successful', [
@@ -132,7 +155,7 @@ class GeneralInfoManager extends Component
 
     public function edit($id)
     {
-        $r = OrganizationData::find($id);
+        $r = OrganizationData::where('organization_id', $this->selectedOrganization)->where('type', 'info')->find($id);
         if (!$r) return;
         $this->editingId = $id;
         $this->selectedOrganization = $r->organization_id;
@@ -147,15 +170,11 @@ class GeneralInfoManager extends Component
     public function update()
     {
         $this->validate();
-        $r = OrganizationData::find($this->editingId);
+        $r = OrganizationData::where('organization_id', $this->selectedOrganization)->where('type', 'info')->find($this->editingId);
         if (!$r) return;
         try {
             $content = $this->composeContent();
-            $metadata = [
-                'category' => $this->category,
-                'keywords' => $this->keywords,
-                'type' => 'manual_entry'
-            ];
+            $metadata = array_merge($r->metadata ?? [], ['category' => $this->category, 'keywords' => $this->keywords]);
             $r->update([
                 'organization_id' => $this->selectedOrganization,
                 'name' => $this->title,
@@ -180,7 +199,7 @@ class GeneralInfoManager extends Component
 
     public function delete($id)
     {
-        $r = OrganizationData::find($id);
+        $r = OrganizationData::where('organization_id', $this->selectedOrganization)->where('type', 'info')->find($id);
         if (!$r) return;
         $orgId = $r->organization_id;
         try {
@@ -190,7 +209,7 @@ class GeneralInfoManager extends Component
             $organization = Organization::find($orgId);
             if ($organization) {
                 $ai = new AiAgentService();
-                $ai->deleteDataFromQdrant($organization->slug, 'general_info', "info_$id");
+                $ai->deleteDataFromQdrant($organization->slug, "info_$id");
                 Log::info(">>> Admin GeneralInfoManager deleted from Qdrant", [
                     'organization_slug' => $organization->slug,
                     'data_type' => 'general_info',

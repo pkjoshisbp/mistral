@@ -6809,7 +6809,8 @@ class WidgetController
     {
         $history=$this->getConversationHistoryForUnderstanding($organization,$sessionId,12);
         $localStart=microtime(true);
-        $advice=app(\App\Services\ConversationV2\LocalSupervisor::class)->advise($message,$history);
+        $prediction=app(\App\Services\ConversationV2\ProductionSupervisor::class)->advise($message,$history,($organization->settings['qwen_hybrid_live']??true)===true);
+        $advice=$prediction['advice'];
         $localMs=(int)round((microtime(true)-$localStart)*1000);
         try {
             $result=app(\App\Services\ConversationV2\Engine::class)->answer($organization,$message,$history,null,['name'=>$userInfo['name']??null],$advice);
@@ -6846,7 +6847,11 @@ class WidgetController
         $this->debugData['input_tokens']=$usage['input_tokens']??null;
         $this->debugData['output_tokens']=$usage['output_tokens']??null;
         $this->debugData['total_elapsed_ms']=(int)round((microtime(true)-$startedAt)*1000);
-        $this->mergeDebugExtra(['local_advice'=>$advice,'local_elapsed_ms'=>$localMs,'supervisor'=>$result['supervisor']??[],'retrieval_trace'=>$result['tools']??[],'gpt_usage'=>$usage]);
+        $this->mergeDebugExtra(['local_advice'=>$advice,'local_elapsed_ms'=>$localMs,'classifier_diagnostics'=>$prediction['diagnostics'],'supervisor'=>$result['supervisor']??[],'retrieval_trace'=>$result['tools']??[],'gpt_usage'=>$usage,'gpt_elapsed_ms'=>$result['gpt_elapsed_ms']??null,'v2_response_validation'=>'passed']);
+        try {
+            if (($prediction['diagnostics']['mode']??null)!=='production_hybrid')
+            $this->mergeDebugExtra(['qwen_shadow_input'=>['fingerprint'=>\App\Services\ConversationV2\HybridShadow::fingerprint($history),'history_count'=>count(array_slice($history,-8))]]);
+        } catch (\Throwable $e) { /* Shadow diagnostics must never affect the answer. */ }
         $conversation=$this->saveConversationToDatabase($organization,$sessionId,$message,$answer,$userInfo,$locationInfo,null);
         $this->writeDebugLog($conversation);
         try {
@@ -16914,6 +16919,9 @@ class WidgetController
                 ]
             ]);
 
+            if (isset($this->debugData['extra']['qwen_shadow_input'])) {
+                $this->debugData['extra']['qwen_shadow_input']['message_id']=$savedUserMessage->id;
+            }
             $this->savedWidgetTurnTimes = [
                 'user_sent_at' => $savedUserMessage->sent_at->toISOString(),
                 'assistant_sent_at' => $savedAiMessage->sent_at->toISOString(),

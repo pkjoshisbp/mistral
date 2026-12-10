@@ -63,14 +63,14 @@
             <div class="mb-3">
                 <div class="input-group">
                     <span class="input-group-text"><i class="fas fa-search"></i></span>
-                    <input type="text" class="form-control" wire:model.live="search" placeholder="Search FAQs by question, answer, category, or keywords...">
+                    <input type="text" class="form-control" wire:model.live="search" placeholder="Search FAQ ID, question, answer, category, or keywords...">
                     @if($search)
                         <button class="btn btn-outline-secondary" wire:click="$set('search', '')" type="button">
                             <i class="fas fa-times"></i>
                         </button>
                     @endif
                 </div>
-                <small class="text-muted d-block mt-1">Search supports question, answer, category, and keyword matching.</small>
+                <small class="text-muted d-block mt-1">Search by exact ID (e.g. 235 or faq_235), question, answer, category, or keywords.</small>
                 @if($search)
                     <small class="text-muted">Showing results for: <strong>{{ $search }}</strong></small>
                 @endif
@@ -156,7 +156,7 @@
             </div>
             @endif
             <h5><i class="fas fa-list"></i> FAQ List</h5>
-            <div class="table-responsive"><table class="table table-striped"><thead><tr><th>Question</th><th>Category</th><th>Sort</th><th>Starter</th><th>Status</th><th></th></tr></thead><tbody>@forelse($this->faqs as $f)<tr><td>{{ $f->question }}</td><td>{{ $f->category ?? '-' }}</td><td>{{ $f->sort_order }}</td><td>@if($f->is_starter_prompt)<span class="badge badge-primary">Yes ({{ $f->starter_sort_order ?? 0 }})</span>@else<span class="badge badge-light">No</span>@endif</td><td>{!! $f->is_active ? '<span class="badge badge-success">Active</span>' : '<span class="badge badge-secondary">Inactive</span>' !!}</td><td><button class="btn btn-sm btn-warning" wire:click="edit({{ $f->id }})"><i class="fas fa-edit"></i></button> <button class="btn btn-sm btn-danger" wire:click="delete({{ $f->id }})" onclick="if(!confirm('Delete?')) { event.preventDefault(); event.stopImmediatePropagation(); }"><i class="fas fa-trash"></i></button></td></tr>@empty<tr><td colspan="6" class="text-muted">No FAQs.</td></tr>@endforelse</tbody></table></div>
+            <div class="table-responsive"><table class="table table-striped"><thead><tr><th>FAQ ID</th><th>Question</th><th>Category</th><th>Sort</th><th>Starter</th><th>Status</th><th></th></tr></thead><tbody>@forelse($this->faqs as $f)<tr wire:key="admin-faq-{{ $f->id }}"><td class="text-nowrap"><code>faq_{{ $f->id }}</code></td><td>{{ $f->question }}</td><td>{{ $f->category ?? '-' }}</td><td>{{ $f->sort_order }}</td><td>@if($f->is_starter_prompt)<span class="badge badge-primary">Yes ({{ $f->starter_sort_order ?? 0 }})</span>@else<span class="badge badge-light">No</span>@endif</td><td>{!! $f->is_active ? '<span class="badge badge-success">Active</span>' : '<span class="badge badge-secondary">Inactive</span>' !!}</td><td><button class="btn btn-sm btn-warning" wire:click="edit({{ $f->id }})"><i class="fas fa-edit"></i></button> <button class="btn btn-sm btn-danger" wire:click="delete({{ $f->id }})" onclick="if(!confirm('Delete?')) { event.preventDefault(); event.stopImmediatePropagation(); }"><i class="fas fa-trash"></i></button></td></tr>@empty<tr><td colspan="7" class="text-muted">No FAQs.</td></tr>@endforelse</tbody></table></div>
             <div class="alert alert-info mt-3"><i class="fas fa-info-circle"></i> FAQs embedded for AI retrieval.</div>
         </div></div>
     </div></section>

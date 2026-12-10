@@ -4026,7 +4026,7 @@ PROMPT;
     public function storeDataToQdrant($organizationSlug, $dataType, $items)
     {
         try {
-            $items = $this->normalizeItemsForQdrant($items);
+            $items = $this->normalizeItemsForQdrant($items, (string) $dataType);
 
             // Filter out items with empty content to avoid overwriting good data with blanks
             $filtered = [];
@@ -4149,7 +4149,7 @@ PROMPT;
     public function updateDataToQdrant($organizationSlug, $dataType, $items, int $timeoutSeconds = 60)
     {
         try {
-            $items = $this->normalizeItemsForQdrant($items);
+            $items = $this->normalizeItemsForQdrant($items, (string) $dataType);
 
             Log::info('Updating data to Qdrant', [
                 'organization_slug' => $organizationSlug,
@@ -4485,9 +4485,9 @@ PROMPT;
         }
     }
 
-    private function normalizeItemsForQdrant(array $items): array
+    private function normalizeItemsForQdrant(array $items, string $dataType = ""): array
     {
-        return array_map(function ($item) {
+        return array_map(function ($item) use ($dataType) {
             if (!is_array($item)) {
                 return $item;
             }
@@ -4563,12 +4563,23 @@ PROMPT;
                 $metadata['csv'] = $csvMeta;
             }
 
+            $explicitKeywords = $keywords;
             [$entity, $keywords, $semanticTerms, $semanticText] = $this->buildOrgNeutralSemanticMetadata(
                 $item,
                 $metadata,
                 $entity,
                 $keywords
             );
+
+            // The general semantic metadata builder caps keywords at 16 terms.
+            // Preserve explicitly curated FAQ phrases, including regional aliases,
+            // rather than silently discarding later entries. Python separately
+            // bounds FAQ embedding text, while payload retains searchable terms.
+            if ($dataType === 'faq' && $explicitKeywords !== '') {
+                $explicitTerms = $this->extractSemanticTerms($explicitKeywords);
+                $generatedTerms = $this->extractSemanticTerms($keywords);
+                $keywords = implode(', ', array_unique(array_merge($explicitTerms, $generatedTerms)));
+            }
 
             if ($entity !== '') {
                 $item['entity'] = $entity;

@@ -4423,16 +4423,9 @@ async def store_data(request: Request):
                 if not semantic_text and semantic_terms:
                     semantic_text = ' '.join(semantic_terms)
 
-                # Build compact embedding text — shorter text means faster CPU embedding.
-                # Rule: title + content (stripped of URLs, capped at 400 chars).
-                # We intentionally skip entity/keywords/semantic_text because:
-                #   - entity is usually the same as title (redundant)
-                #   - keywords is a tokenised re-hash of the title (redundant)
-                #   - semantic_text is yet another copy of the same words
-                # Repeating the same info just inflates token count without
-                # improving retrieval quality.
-                # NOTE: payload['content'] still holds the FULL original content
-                # so the LLM always gets complete context when answering.
+                # FAQ keywords contain useful synonyms and multilingual aliases.
+                # Include them in FAQ vectors only; other data types retain the
+                # compact title/content representation. Full answers stay in payload.
                 raw_content = item.get('content', '')
                 # Strip URL lines (product_url: ...) from embedding text
                 content_for_embed = re.sub(r'\s*product_url:.*', '', raw_content, flags=re.IGNORECASE).strip()
@@ -4447,6 +4440,19 @@ async def store_data(request: Request):
                     embed_parts.append(content_for_embed)
                 elif item.get('category'):
                     embed_parts.append(item['category'])
+
+                if data_type == "faq" and keywords:
+                    # Bound keyword length separately from answer truncation.
+                    keyword_parts = []
+                    seen_keywords = set()
+                    for part in re.split(r"[,|;\n]+", keywords):
+                        part = " ".join(part.split())
+                        key = part.casefold()
+                        if part and key not in seen_keywords:
+                            seen_keywords.add(key)
+                            keyword_parts.append(part)
+                    if keyword_parts:
+                        embed_parts.append("Keywords: " + ", ".join(keyword_parts)[:800])
 
                 full_text = " ".join(embed_parts).strip()
                 if not full_text.strip():
