@@ -38,8 +38,11 @@ class CompanionController extends Controller
     private function org(Request $request, int $orgId): Organization
     {
         abort_unless($request->user()?->tokenCan('companion'), 403);
-        return $this->organizations($request->user())->firstWhere('id', $orgId)
-            ?? abort(403, 'Organization access denied');
+        abort_unless($this->organizations($request->user())->contains('id', $orgId),
+            403, 'Organization access denied');
+        // The organization selector returns compact records. Fetch the full model
+        // before reading or updating JSON settings.
+        return Organization::where('is_active', true)->findOrFail($orgId);
     }
 
     public function me(Request $request)
@@ -58,10 +61,39 @@ class CompanionController extends Controller
 
     public function conversations(Request $request, int $orgId)
     {
-        $org=$this->org($request,$orgId);
-        return ChatConversation::where('organization_id',$org->id)
-            ->orderByDesc('last_activity_at')
-            ->withCount('messages')->paginate(30,['id','conversation_id','visitor_name','visitor_email','visitor_phone','visitor_location','visitor_country','status','agent_status','assigned_agent_id','last_activity_at','created_at']);
+        $org = $this->org($request, $orgId);
+        $filters = $request->validate([
+            'view' => 'sometimes|in:all,live',
+            'search' => 'nullable|string|max:150',
+            'status' => 'nullable|in:ai_active,agent_active,agent_assigned,escalation_requested,closed',
+            'from' => 'nullable|date_format:Y-m-d',
+            'to' => 'nullable|date_format:Y-m-d|after_or_equal:from',
+            'per_page' => 'sometimes|integer|min:1|max:50',
+        ]);
+        $query = ChatConversation::where('organization_id', $org->id);
+        if (($filters['view'] ?? 'all') === 'live') {
+            $query->whereIn('agent_status', ['escalation_requested', 'agent_active', 'agent_assigned']);
+        }
+        if (!empty($filters['status'])) {
+            $query->where('agent_status', $filters['status']);
+        }
+        if (!empty($filters['from'])) $query->whereDate('created_at', '>=', $filters['from']);
+        if (!empty($filters['to'])) $query->whereDate('created_at', '<=', $filters['to']);
+        if ($term = trim((string)($filters['search'] ?? ''))) {
+            $query->where(function ($q) use ($term) {
+                $like = '%' . addcslashes($term, '%_\\') . '%';
+                $q->where('visitor_name', 'like', $like)
+                  ->orWhere('visitor_email', 'like', $like)
+                  ->orWhere('visitor_phone', 'like', $like)
+                  ->orWhereHas('messages', fn($messages) => $messages->where('message', 'like', $like));
+            });
+        }
+        return $query->withCount('messages')->orderByDesc('last_activity_at')
+            ->orderByDesc('id')->paginate($filters['per_page'] ?? 20, [
+                'id','conversation_id','visitor_name','visitor_email','visitor_phone',
+                'visitor_location','visitor_country','status','agent_status',
+                'assigned_agent_id','last_activity_at','created_at',
+            ]);
     }
 
     public function messages(Request $request, int $orgId, int $id)
@@ -137,6 +169,24 @@ class CompanionController extends Controller
             'welcome_message'=>$data['welcome_message'] ?? '',
             'widget_enabled'=>$data['widget_enabled'] ?? true,
         ]);
+    }
+
+    public function updateSettings(Request $request, int $orgId)
+    {
+        $org = $this->org($request, $orgId);
+        $validated = $request->validate([
+            'widget_position' => 'sometimes|in:bottom-left,bottom-right,top-left,top-right',
+            'primary_color' => ['sometimes', 'regex:/^#[0-9A-Fa-f]{6}$/'],
+            'welcome_message' => 'sometimes|string|max:1000',
+            'widget_enabled' => 'sometimes|boolean',
+        ]);
+        $org->settings = array_merge($org->settings ?? [], $validated);
+        $org->save();
+        \Log::info('Companion widget settings updated', [
+            'organization_id' => $org->id, 'user_id' => $request->user()->id,
+            'fields' => array_keys($validated),
+        ]);
+        return $this->settings($request, $orgId);
     }
 
     public function action(Request $request, int $orgId, int $id, string $action)

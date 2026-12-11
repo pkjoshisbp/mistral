@@ -41,7 +41,7 @@ class SettingsManager extends Component
     public $ai_model_provider = 'openai';
     public $ai_backend_type = 'ollama'; // ollama or llamacpp
     public $openai_api_key = '';
-    public $openai_default_model = 'gpt-5-mini';
+    public $openai_default_model = 'gpt-6.1-terra';
     public $llama_default_model = 'llama3.2:3b';
     public $llamacpp_model_path = '';
     public $llamacpp_model_repo = 'custom/Llama-3.2-3B-Instruct-Q8_0-Custom';
@@ -178,7 +178,7 @@ class SettingsManager extends Component
         $this->ai_model_provider = AdminSetting::get('ai_model_provider', config('app.ai_model_provider', 'openai'));
         $this->ai_backend_type = AdminSetting::get('ai_backend_type', 'ollama');
         $this->openai_api_key = AdminSetting::get('openai_api_key', '');
-        $this->openai_default_model = AdminSetting::get('openai_default_model', 'gpt-5-mini');
+        $this->openai_default_model = AdminSetting::get('openai_default_model', 'gpt-6.1-terra');
         $this->llama_default_model = AdminSetting::get('llama_default_model', 'llama3.2:3b');
         if (!array_key_exists($this->llama_default_model, $this->getAvailableLlamaModels())) {
             $this->llama_default_model = 'llama3.2:3b';
@@ -388,7 +388,7 @@ class SettingsManager extends Component
         $envUpdates = [
             'AI_MODEL_PROVIDER' => $this->ai_model_provider,
             'AI_BACKEND_TYPE' => $this->ai_backend_type,
-            'OPENAI_DEFAULT_MODEL' => $this->openai_default_model ?: 'gpt-5-mini',
+            'OPENAI_DEFAULT_MODEL' => $this->openai_default_model ?: 'gpt-6.1-terra',
         ];
         
         if ($this->openai_api_key) {

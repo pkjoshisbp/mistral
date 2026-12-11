@@ -431,12 +431,14 @@
                                     <div class="form-group">
                                         <label for="openai_default_model">OpenAI Model</label>
                                         <select wire:model="openai_default_model" class="form-control @error('openai_default_model') is-invalid @enderror">
-                                            <option value="gpt-5-mini">GPT-5 Mini (Default)</option>
+                                            <option value="gpt-6.1-terra">GPT-6.1 Terra (Default)</option>
+                                            <option value="gpt-6-luna">GPT-6 Luna</option>
+                                            <option value="gpt-5-mini">GPT-5 Mini (Deprecated)</option>
                                             <option value="gpt-5.1-mini">GPT-5.1 Mini (requires account access)</option>
                                             <option value="gpt-5.1">GPT-5.1</option>
                                         </select>
                                         @error('openai_default_model')<div class="invalid-feedback">{{ $message }}</div>@enderror
-                                        <small class="form-text text-muted">Used for answer generation; query understanding also defaults to GPT-5 Mini.</small>
+                                        <small class="form-text text-muted">Used for answer generation; query understanding is configured separately.</small>
                                     </div>
                                 </div>
                             </div>

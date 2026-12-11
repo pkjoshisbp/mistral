@@ -4420,7 +4420,7 @@ PROMPT;
                 'model' => isset($usageMeta['model']) && trim((string) $usageMeta['model']) !== '' ? trim((string) $usageMeta['model']) : null,
                 'tokens_used' => $tokensUsed,
                 'input_tokens' => $inputTokens > 0 ? $inputTokens : null,
-                'cached_input_tokens' => isset($usageMeta['cached_input_tokens']) && $usageMeta['cached_input_tokens'] > 0 ? (int) $usageMeta['cached_input_tokens'] : null,
+                'cached_input_tokens' => isset($usageMeta['cached_input_tokens']) ? max(0, min((int) $inputTokens, (int) $usageMeta['cached_input_tokens'])) : null,
                 'output_tokens' => $outputTokens > 0 ? $outputTokens : null,
                 'visible_output_tokens' => isset($usageMeta['visible_output_tokens']) && $usageMeta['visible_output_tokens'] > 0 ? (int) $usageMeta['visible_output_tokens'] : null,
                 'reasoning_tokens' => isset($usageMeta['reasoning_tokens']) && $usageMeta['reasoning_tokens'] > 0 ? (int) $usageMeta['reasoning_tokens'] : null,

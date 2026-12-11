@@ -4,8 +4,8 @@ return [
     'api_key' => env('OPENAI_API_KEY'),
     'organization' => env('OPENAI_ORGANIZATION'),
     'request_timeout' => env('OPENAI_REQUEST_TIMEOUT', 30),
-    'default_model' => env('OPENAI_DEFAULT_MODEL', 'gpt-5-mini'),
-    'query_understanding_model' => env('OPENAI_QUERY_UNDERSTANDING_MODEL', 'gpt-5-mini'),
+    'default_model' => env('OPENAI_DEFAULT_MODEL', 'gpt-6.1-terra'),
+    'query_understanding_model' => env('OPENAI_QUERY_UNDERSTANDING_MODEL', 'gpt-6.1-terra'),
     'query_understanding_reasoning_effort' => env('OPENAI_QUERY_UNDERSTANDING_REASONING_EFFORT', 'low'),
     'query_understanding_max_completion_tokens' => env('OPENAI_QUERY_UNDERSTANDING_MAX_COMPLETION_TOKENS', 800),
     'max_completion_tokens' => env('OPENAI_MAX_COMPLETION_TOKENS', 4096),
@@ -22,6 +22,16 @@ return [
     |
     */
     'pricing_per_million' => [
+        'gpt-6.1-terra' => [
+            'input' => (float) env('OPENAI_GPT61_TERRA_INPUT_PER_1M', 1.00),
+            'cached_input' => (float) env('OPENAI_GPT61_TERRA_CACHED_INPUT_PER_1M', 0.05),
+            'output' => (float) env('OPENAI_GPT61_TERRA_OUTPUT_PER_1M', 5.00),
+        ],
+        'gpt-6-luna' => [
+            'input' => (float) env('OPENAI_GPT6_LUNA_INPUT_PER_1M', 0.10),
+            'cached_input' => (float) env('OPENAI_GPT6_LUNA_CACHED_INPUT_PER_1M', 0.01),
+            'output' => (float) env('OPENAI_GPT6_LUNA_OUTPUT_PER_1M', 0.50),
+        ],
         'gpt-5.4' => [
             'input' => (float) env('OPENAI_GPT54_INPUT_PER_1M', 2.50),
             'cached_input' => (float) env('OPENAI_GPT54_CACHED_INPUT_PER_1M', 0.25),

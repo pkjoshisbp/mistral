@@ -117,6 +117,7 @@ Route::prefix('v1/companion')->group(function () {
         Route::post('/organizations/{orgId}/faqs', [\App\Http\Controllers\Api\CompanionController::class, 'saveFaq']);
         Route::put('/organizations/{orgId}/faqs/{id}', [\App\Http\Controllers\Api\CompanionController::class, 'saveFaq']);
         Route::get('/organizations/{orgId}/settings', [\App\Http\Controllers\Api\CompanionController::class, 'settings']);
+        Route::put('/organizations/{orgId}/settings', [\App\Http\Controllers\Api\CompanionController::class, 'updateSettings']);
         Route::get('/organizations/{orgId}/conversations', [\App\Http\Controllers\Api\CompanionController::class, 'conversations']);
         Route::get('/organizations/{orgId}/conversations/{id}', [\App\Http\Controllers\Api\CompanionController::class, 'messages']);
         Route::post('/organizations/{orgId}/conversations/{id}/{action}', [\App\Http\Controllers\Api\CompanionController::class, 'action']);

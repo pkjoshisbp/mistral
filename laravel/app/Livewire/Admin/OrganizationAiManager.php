@@ -142,7 +142,7 @@ class OrganizationAiManager extends Component
         if ($this->aiModelProvider === 'openai') {
             $this->aiModel = $settings['openai_model']
                 ?? $settings['ai_model']
-                ?? AdminSetting::get('openai_default_model', 'gpt-5-mini');
+                ?? AdminSetting::get('openai_default_model', 'gpt-6.1-terra');
         } else {
             $defaultLlamaModel = $this->aiBackendType === 'llamacpp'
                 ? AdminSetting::get('llamacpp_model_repo', 'llama-3.2-3b-instruct-q4_k_m.gguf')
@@ -378,7 +378,9 @@ class OrganizationAiManager extends Component
         $models = [
             'gpt-5.4-mini' => 'GPT-5.4 mini',
             'gpt-5.4' => 'GPT-5.4',
-            'gpt-5-mini' => 'GPT-5 mini (Current default)',
+            'gpt-6.1-terra' => 'GPT-6.1 Terra (Default)',
+            'gpt-6-luna' => 'GPT-6 Luna',
+            'gpt-5-mini' => 'GPT-5 mini (Deprecated)',
             'gpt-5.1-mini' => 'GPT-5.1 mini (requires account access)',
             'gpt-5' => 'GPT-5',
             'gpt-5.1' => 'GPT-5.1',
@@ -388,7 +390,7 @@ class OrganizationAiManager extends Component
             'gpt-4o-mini' => 'GPT-4o mini',
         ];
 
-        $configured = trim((string) AdminSetting::get('openai_default_model', 'gpt-5-mini'));
+        $configured = trim((string) AdminSetting::get('openai_default_model', 'gpt-6.1-terra'));
         if ($configured !== '' && !isset($models[$configured])) {
             $models = [$configured => $configured . ' (Configured Default)'] + $models;
         }
