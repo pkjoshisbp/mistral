@@ -6852,6 +6852,13 @@ class WidgetController
             if (($prediction['diagnostics']['mode']??null)!=='production_hybrid')
             $this->mergeDebugExtra(['qwen_shadow_input'=>['fingerprint'=>\App\Services\ConversationV2\HybridShadow::fingerprint($history),'history_count'=>count(array_slice($history,-8))]]);
         } catch (\Throwable $e) { /* Shadow diagnostics must never affect the answer. */ }
+        // Store only a fingerprint and message reference, not another copy of the chat.
+        try {
+            $this->mergeDebugExtra(['qwen_feedback_input'=>[
+                'fingerprint'=>\App\Services\ConversationV2\HybridShadow::fingerprint($history),
+                'history_count'=>count(array_slice($history,-8)),
+            ]]);
+        } catch (\Throwable $e) { /* Feedback metadata must not affect chat. */ }
         $conversation=$this->saveConversationToDatabase($organization,$sessionId,$message,$answer,$userInfo,$locationInfo,null);
         $this->writeDebugLog($conversation);
         try {
@@ -16921,6 +16928,9 @@ class WidgetController
 
             if (isset($this->debugData['extra']['qwen_shadow_input'])) {
                 $this->debugData['extra']['qwen_shadow_input']['message_id']=$savedUserMessage->id;
+            }
+            if (isset($this->debugData['extra']['qwen_feedback_input'])) {
+                $this->debugData['extra']['qwen_feedback_input']['message_id']=$savedUserMessage->id;
             }
             $this->savedWidgetTurnTimes = [
                 'user_sent_at' => $savedUserMessage->sent_at->toISOString(),

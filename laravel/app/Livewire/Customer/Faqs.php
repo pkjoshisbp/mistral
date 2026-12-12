@@ -22,6 +22,7 @@ class Faqs extends Component
     public $response_guidance = '';
     public $category = '';
     public $keywords = '';
+    public $query_aliases = '';
     public $sort_order = 0;
     public $is_active = true;
     public $is_starter_prompt = false;
@@ -39,6 +40,7 @@ class Faqs extends Component
         'response_guidance' => 'nullable|string|max:2000',
         'category' => 'nullable|string',
         'keywords' => 'nullable|string',
+        'query_aliases' => 'nullable|string|max:5500',
         'sort_order' => 'nullable|integer',
         'is_active' => 'boolean',
         'is_starter_prompt' => 'boolean',
@@ -108,7 +110,8 @@ class Faqs extends Component
                 $query->where('question', 'like', $search)
                       ->orWhere('answer', 'like', $search)
                       ->orWhere('category', 'like', $search)
-                      ->orWhere('keywords', 'like', $search);
+                      ->orWhere('keywords', 'like', $search)
+                      ->orWhere('query_aliases', 'like', $search);
             });
         }
         
@@ -119,6 +122,7 @@ class Faqs extends Component
     {
     $this->editingId = null;
     $this->question = $this->answer = $this->follow_up = $this->response_guidance = $this->category = $this->keywords = '';
+        $this->query_aliases = '';
         $this->sort_order = 0;
         $this->is_active = true;
         $this->is_starter_prompt = false;
@@ -143,6 +147,7 @@ class Faqs extends Component
             'response_guidance' => (string) $this->response_guidance,
             'category' => (string) $this->category,
             'keywords' => (string) $this->keywords,
+            'query_aliases' => (string) $this->query_aliases,
             'sort_order' => (int) $this->sort_order,
             'is_active' => (bool) $this->is_active,
             'is_starter_prompt' => (bool) $this->is_starter_prompt,
@@ -163,6 +168,7 @@ class Faqs extends Component
             'response_guidance' => (string) $this->response_guidance,
             'category' => (string) $this->category,
             'keywords' => (string) $this->keywords,
+            'query_aliases' => (string) $this->query_aliases,
             'sort_order' => (int) $this->sort_order,
             'is_active' => (bool) $this->is_active,
             'is_starter_prompt' => (bool) $this->is_starter_prompt,
@@ -199,6 +205,7 @@ class Faqs extends Component
         $this->editingId = null;
         // Do not wipe on purpose if form is already open and blank; but ensure blank for new
         $this->question = $this->answer = $this->category = $this->keywords = '';
+        $this->query_aliases = '';
         $this->sort_order = 0;
         $this->is_active = true;
         $this->is_starter_prompt = false;
@@ -224,6 +231,7 @@ class Faqs extends Component
                 $this->editingId = null;
                 $this->showForm = true;
                 $this->question = $this->answer = $this->category = $this->keywords = '';
+        $this->query_aliases = '';
                 $this->sort_order = 0;
                 $this->is_active = true;
                 $this->is_starter_prompt = false;
@@ -238,6 +246,7 @@ class Faqs extends Component
             // Discard and start new blank
             $this->editingId = null;
             $this->question = $this->answer = $this->category = $this->keywords = '';
+        $this->query_aliases = '';
             $this->sort_order = 0;
             $this->is_active = true;
             $this->is_starter_prompt = false;
@@ -263,6 +272,8 @@ class Faqs extends Component
     public function create()
     {
         $this->validate();
+        $aliases = \App\Services\ConversationV2\ManualFaqAliases::parse($this->query_aliases, $this->question);
+        \App\Services\ConversationV2\ManualFaqAliases::validateForOrganization((int)$this->orgId(), null, $this->question, $aliases);
         $org = $this->orgId();
         
     // Sanitize provided HTML before saving
@@ -279,6 +290,7 @@ class Faqs extends Component
                 'response_guidance' => trim((string) $this->response_guidance),
                 'category' => $this->category,
                 'keywords' => $this->keywords,
+                'query_aliases' => $aliases,
                 'sort_order' => $this->sort_order,
                 'is_active' => $this->is_active,
                 'is_starter_prompt' => (bool) $this->is_starter_prompt,
@@ -287,6 +299,7 @@ class Faqs extends Component
 
             // Sync to Qdrant using new unified system
             $this->syncFaqToQdrant($faq);
+            try { app(\App\Services\ConversationV2\ManualFaqAliases::class)->sync($faq); } catch (\Throwable $e) { \Illuminate\Support\Facades\Log::warning('Manual alias sync failed', ['faq_id'=> $faq->id]); session()->flash('error', 'FAQ saved, but semantic alias indexing failed. Save again to retry. Exact alias matching remains available.'); }
 
             session()->flash('message', 'FAQ added and synced to AI system');
             $this->resetForm();
@@ -309,6 +322,7 @@ class Faqs extends Component
         $this->response_guidance = (string) ($f->response_guidance ?? '');
         $this->category = $f->category;
         $this->keywords = $f->keywords;
+        $this->query_aliases = implode("\n", $f->query_aliases ?? []);
         $this->sort_order = $f->sort_order ?? 0;
         $this->is_active = (bool)$f->is_active;
         $this->is_starter_prompt = (bool) ($f->is_starter_prompt ?? false);
@@ -323,6 +337,8 @@ class Faqs extends Component
     public function update()
     {
         $this->validate();
+        $aliases = \App\Services\ConversationV2\ManualFaqAliases::parse($this->query_aliases, $this->question);
+        \App\Services\ConversationV2\ManualFaqAliases::validateForOrganization((int)$this->orgId(), (int)$this->editingId, $this->question, $aliases);
         $f = OrganizationFaq::where('organization_id', $this->orgId())->find($this->editingId);
         if (!$f) return;
         
@@ -338,6 +354,7 @@ class Faqs extends Component
                 'response_guidance' => trim((string) $this->response_guidance),
                 'category' => $this->category,
                 'keywords' => $this->keywords,
+                'query_aliases' => $aliases,
                 'sort_order' => $this->sort_order,
                 'is_active' => $this->is_active,
                 'is_starter_prompt' => (bool) $this->is_starter_prompt,
@@ -346,6 +363,7 @@ class Faqs extends Component
 
             // Sync updated FAQ to Qdrant using new unified system
             $this->syncFaqToQdrant($f);
+            try { app(\App\Services\ConversationV2\ManualFaqAliases::class)->sync($f); } catch (\Throwable $e) { \Illuminate\Support\Facades\Log::warning('Manual alias sync failed', ['faq_id'=> $f->id]); session()->flash('error', 'FAQ saved, but semantic alias indexing failed. Save again to retry. Exact alias matching remains available.'); }
 
             session()->flash('message', 'FAQ updated and synced to AI system');
             $this->resetForm();

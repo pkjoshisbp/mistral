@@ -20,6 +20,7 @@ class OrganizationFaq extends Model
         'response_guidance',
         'category',
         'keywords',
+        'query_aliases',
         'sort_order',
         'is_active',
         'is_starter_prompt',
@@ -27,6 +28,7 @@ class OrganizationFaq extends Model
     ];
 
     protected $casts = [
+        'query_aliases' => 'array',
         'is_active' => 'boolean',
         'is_starter_prompt' => 'boolean',
         'sort_order' => 'integer',

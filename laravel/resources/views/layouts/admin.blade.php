@@ -193,6 +193,12 @@
             </a>
           </li>
           <li class="nav-item">
+            <a href="{{ route('admin.conversation-v2-pilot') }}" class="nav-link {{ request()->routeIs('admin.conversation-v2-pilot*') ? 'active' : '' }}">
+              <i class="nav-icon fas fa-flask"></i>
+              <p>Conversation V2 Testing</p>
+            </a>
+          </li>
+          <li class="nav-item">
             <a href="{{ route('admin.ai-quality') }}" class="nav-link {{ request()->routeIs('admin.ai-quality') ? 'active' : '' }}">
               <i class="nav-icon fas fa-clipboard-check"></i>
               <p>AI Quality Review</p>

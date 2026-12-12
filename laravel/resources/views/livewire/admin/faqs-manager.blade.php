@@ -83,6 +83,12 @@
                         <div class="col-md-6 mb-2"><label>Question *</label><input type="text" wire:model="question" class="form-control">@error('question')<small class="text-danger">{{ $message }}</small>@enderror</div>
                         <div class="col-md-3 mb-2"><label>Category</label><input type="text" wire:model="category" class="form-control"></div>
                         <div class="col-md-3 mb-2"><label>Keywords</label><input type="text" wire:model="keywords" class="form-control" placeholder="comma separated"><small class="text-muted d-block mt-1">Use comma-separated keywords to improve retrieval quality.</small></div>
+                        <div class="col-md-12 mb-3">
+                            <label>Alternative questions (aliases)</label>
+                            <textarea wire:model="query_aliases" class="form-control @error('query_aliases') is-invalid @enderror" rows="4" maxlength="5500" placeholder="Enter one alternative question per line"></textarea>
+                            <small class="text-muted d-block mt-1">Optional. Add up to 20 alternative phrasings that share this FAQ answer. Exact matches receive 100% relevance; each alias is also indexed individually for semantic search.</small>
+                            @error('query_aliases')<div class="invalid-feedback">{{ $message }}</div>@enderror
+                        </div>
                         <div class="col-md-12 mb-2">
                             <div class="d-flex justify-content-between align-items-center mb-2">
                                 <label class="form-label mb-0">Answer * (HTML)</label>

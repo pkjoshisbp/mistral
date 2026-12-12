@@ -35,6 +35,9 @@ return [
         'url' => env('AI_AGENT_URL', 'http://localhost:8111'),
         'enforce_limits' => env('AI_ENFORCE_LIMITS', true),
         'intent_model' => env('AI_INTENT_MODEL', 'llama3.2:1b'),
+        'unified_faq_search' => env('AI_FAQ_UNIFIED_SEARCH', true),
+        'qdrant_url' => env('QDRANT_URL', 'http://localhost:6333'),
+        'qdrant_collection_prefix' => env('QDRANT_COLLECTION_PREFIX', 'bge20261207__'),
     ],
 
     'vastai' => [

@@ -267,6 +267,9 @@ document.addEventListener('DOMContentLoaded', function () {
                 </button>
             </div>
             <div class="modal-body p-0" style="max-height:72vh;overflow-y:auto;">
+                @if($correctionNotice)
+                    <div class="alert alert-success m-2 py-2" role="status">{{ $correctionNotice }}</div>
+                @endif
                 @if(empty($debugLogs))
                     <div class="text-center p-5 text-muted">
                         <i class="fas fa-info-circle fa-2x mb-2 d-block"></i>

@@ -7,6 +7,8 @@ use Livewire\WithPagination;
 use App\Models\ChatConversation;
 use App\Models\ChatMessage;
 use App\Models\LlmDebugLog;
+use App\Models\QwenClassificationCorrection;
+use App\Services\ConversationV2\ClassificationFeedback;
 use App\Models\Organization;
 use App\Models\TokenUsageLog;
 use App\Services\ChatConversationCleanupService;
@@ -26,6 +28,10 @@ class ChatHistoryManager extends Component
     public $modalConversation = null;
     public $debugLogs = [];        // debug records for the open debug modal
     public $debugConversationId = null;
+    public $correctionLogId = null;
+    public $correctionLabel = '';
+    public $correctionRemarks = '';
+    public $correctionNotice = '';
 
     protected $queryString = [
         'search' => ['except' => ''],
@@ -73,12 +79,22 @@ class ChatHistoryManager extends Component
 
     public function openDebugModal($conversationId)
     {
+        abort_unless(Auth::user()?->role === 'admin', 403);
+        $this->resetCorrectionEditor();
+        $this->correctionNotice = '';
         $this->debugConversationId = $conversationId;
         $this->debugLogs = LlmDebugLog::where('conversation_id', $conversationId)
             ->orderByDesc('created_at')
             ->get()
             ->toArray();
+        $corrections = QwenClassificationCorrection::whereIn('debug_log_id',array_column($this->debugLogs,'id'))->get()->keyBy('debug_log_id');
         foreach ($this->debugLogs as &$log) {
+            $correction = $corrections->get($log['id']);
+            $log['classification_correction'] = $correction ? [
+                'label'=>$correction->corrected_classification,
+                'training_status'=>$correction->training_status,
+                'updated_at'=>$correction->updated_at?->toDateTimeString(),
+            ] : null;
             $orgId = (int) ($log['organization_id'] ?? 0);
             $ids = ['faq'=>[], 'data'=>[]];
             foreach (data_get($log, 'extra.retrieval_trace', []) ?? [] as $step) {
@@ -109,7 +125,63 @@ class ChatHistoryManager extends Component
     {
         $this->debugConversationId = null;
         $this->debugLogs = [];
+        $this->resetCorrectionEditor();
+        $this->correctionNotice = '';
         $this->dispatch('hide-debug-modal');
+    }
+
+    private function correctionSource(int $id): LlmDebugLog
+    {
+        abort_unless(Auth::user()?->role === 'admin', 403);
+        abort_unless($this->debugConversationId, 404);
+        $log = LlmDebugLog::where('conversation_id',$this->debugConversationId)->findOrFail($id);
+        abort_unless(ClassificationFeedback::eligible($log), 422);
+        return $log;
+    }
+
+    private function resetCorrectionEditor(): void
+    {
+        $this->correctionLogId = null;
+        $this->correctionLabel = '';
+        $this->correctionRemarks = '';
+        $this->resetValidation(['correctionLabel','correctionRemarks']);
+    }
+
+    public function editClassification(int $id): void
+    {
+        $log = $this->correctionSource($id);
+        $this->resetCorrectionEditor();
+        $this->correctionNotice = '';
+        $correction = QwenClassificationCorrection::where('debug_log_id',$id)->first();
+        $this->correctionLogId = $id;
+        $this->correctionLabel = $correction?->corrected_classification ?? (string)data_get($log->extra,'local_advice.classification');
+        $this->correctionRemarks = $correction?->remarks ?? '';
+    }
+
+    public function cancelClassificationCorrection(): void
+    {
+        $this->resetCorrectionEditor();
+    }
+
+    public function saveClassificationCorrection(): void
+    {
+        $log = $this->correctionSource((int)$this->correctionLogId);
+        $this->validate([
+            'correctionLabel'=>'required|string|in:independent,contextual,acknowledgement,ambiguous',
+            'correctionRemarks'=>'nullable|string|max:1000',
+        ]);
+        $correction = app(ClassificationFeedback::class)->save($log,$this->correctionLabel,$this->correctionRemarks,(int)Auth::id());
+        foreach ($this->debugLogs as &$row) {
+            if ((int)$row['id'] !== (int)$log->id) continue;
+            $row['classification_correction'] = [
+                'label'=>$correction->corrected_classification,
+                'training_status'=>$correction->training_status,
+                'updated_at'=>$correction->updated_at?->toDateTimeString(),
+            ];
+        }
+        unset($row);
+        $this->resetCorrectionEditor();
+        $this->correctionNotice = 'Correction saved for future training. Live classification is unchanged.';
     }
 
     public function exportSession($sessionId)
