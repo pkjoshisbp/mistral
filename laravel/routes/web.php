@@ -624,6 +624,12 @@ Route::get('/admin', function () {
 
 // Admin Routes (for system administrators)
 Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(function () {
+    Route::get('/adaptive-voice', [\App\Http\Controllers\Admin\AdaptiveVoiceController::class, 'index'])->name('adaptive-voice');
+    Route::post('/adaptive-voice/transcribe', [\App\Http\Controllers\Admin\AdaptiveVoiceController::class, 'transcribe'])->middleware('throttle:6,1')->name('adaptive-voice.transcribe');
+    Route::post('/adaptive-voice/save', [\App\Http\Controllers\Admin\AdaptiveVoiceController::class, 'save'])->middleware('throttle:12,1')->name('adaptive-voice.save');
+    Route::get('/adaptive-voice/recordings', [\App\Http\Controllers\Admin\AdaptiveVoiceController::class, 'recordings'])->middleware('throttle:30,1')->name('adaptive-voice.recordings');
+    Route::delete('/adaptive-voice/recordings/{id}', [\App\Http\Controllers\Admin\AdaptiveVoiceController::class, 'delete'])->middleware('throttle:12,1')->name('adaptive-voice.delete');
+
     Route::get('/conversation-v2-pilot', [\App\Http\Controllers\ConversationV2PilotController::class, 'index'])->name('conversation-v2-pilot');
     Route::post('/conversation-v2-pilot', [\App\Http\Controllers\ConversationV2PilotController::class, 'chat'])->middleware('throttle:12,1')->name('conversation-v2-pilot.chat');
 

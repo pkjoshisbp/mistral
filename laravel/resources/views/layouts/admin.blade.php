@@ -199,6 +199,12 @@
             </a>
           </li>
           <li class="nav-item">
+            <a href="{{ route('admin.adaptive-voice') }}" class="nav-link {{ request()->routeIs('admin.adaptive-voice*') ? 'active' : '' }}">
+              <i class="nav-icon fas fa-microphone"></i>
+              <p>Adaptive Voice Training</p>
+            </a>
+          </li>
+          <li class="nav-item">
             <a href="{{ route('admin.ai-quality') }}" class="nav-link {{ request()->routeIs('admin.ai-quality') ? 'active' : '' }}">
               <i class="nav-icon fas fa-clipboard-check"></i>
               <p>AI Quality Review</p>

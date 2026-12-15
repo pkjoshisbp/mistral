@@ -468,8 +468,21 @@
                 return;
             }
 
-            // On mobile when open, CSS handles fullscreen — no JS overrides needed
-            if (this.isMobile() && this.isOpen) return;
+            const widget = document.getElementById(this.ids.widget);
+            const mobileOpen = this.isMobile() && this.isOpen;
+            widget?.classList.toggle('ai-mobile-open', mobileOpen);
+            this.setMobileScrollLock(mobileOpen);
+            if (mobileOpen) {
+                // Clear desktop inline limits and track the visible viewport, including keyboard.
+                chatWindow.style.removeProperty('max-height');
+                chatWindow.style.removeProperty('height');
+                const vv = window.visualViewport;
+                widget.style.setProperty('--ai-visible-height', Math.floor(vv?.height || window.innerHeight) + 'px');
+                widget.style.setProperty('--ai-visible-top', Math.max(0, vv?.offsetTop || 0) + 'px');
+                return;
+            }
+            widget?.style.removeProperty('--ai-visible-height');
+            widget?.style.removeProperty('--ai-visible-top');
 
             const offsetY = Number(this.config?.offsetY || 20);
             const launcherHeight = 60;
@@ -484,6 +497,18 @@
                 chatWindow.style.setProperty('height', `${Math.floor(targetExpandedHeight)}px`, 'important');
             } else {
                 chatWindow.style.removeProperty('height');
+            }
+        }
+
+        setMobileScrollLock(locked) {
+            if (locked && !this.mobileScrollLock) {
+                this.mobileScrollLock = true;
+                document.documentElement.classList.add('ai-chat-scroll-locked');
+            } else if (!locked && this.mobileScrollLock) {
+                this.mobileScrollLock = false;
+                if (!document.querySelector('.ai-chat-widget.ai-mobile-open')) {
+                    document.documentElement.classList.remove('ai-chat-scroll-locked');
+                }
             }
         }
 
@@ -685,7 +710,7 @@
                 'flex-wrap': 'nowrap',
                 'width': '100%',
                 'margin': '0',
-                'padding': 'calc(18px + env(safe-area-inset-top)) 22px 18px 22px',
+                'padding': 'var(--ai-header-padding, calc(18px + env(safe-area-inset-top)) 22px 18px 22px)',
                 'gap': '14px',
                 'box-sizing': 'border-box',
             });
@@ -733,7 +758,7 @@
                 msgContainer.style.setProperty('width', '100%', 'important');
                 msgContainer.style.setProperty('align-items', 'flex-start', 'important');
                 msgContainer.style.setProperty('margin', '0', 'important');
-                msgContainer.style.setProperty('padding', '22px 22px 12px 22px', 'important');
+                msgContainer.style.setProperty('padding', 'var(--ai-message-padding, 22px 22px 12px 22px)', 'important');
             }
 
             // Input container
@@ -742,7 +767,7 @@
                 'align-items': 'center',
                 'width': '100%',
                 'margin': '0',
-                'padding': '18px 20px 20px 20px',
+                'padding': 'var(--ai-input-padding, 18px 20px 20px 20px)',
                 'flex': '0 0 auto',
                 'box-sizing': 'border-box',
             });
@@ -891,7 +916,7 @@
                 chatWindow.style.setProperty('display', 'flex', 'important');
                 chatWindow.style.setProperty('visibility', 'visible', 'important');
                 if (this.isMobile()) {
-                    widgetEl?.classList.add('ai-mobile-open');
+                    this.applyViewportBounds();
                 } else {
                     this.applyViewportBounds();
                     button.style.transform = 'scale(0.9)';
@@ -928,6 +953,7 @@
                 chatWindow.style.setProperty('display', 'none', 'important');
                 chatWindow.style.setProperty('visibility', 'hidden', 'important');
                 widgetEl?.classList.remove('ai-mobile-open');
+                this.applyViewportBounds();
                 button.style.transform = 'scale(1)';
                 this.stopAgentPolling();
             }
@@ -1498,7 +1524,7 @@
             el.style.setProperty('background', 'transparent', 'important');
             el.style.setProperty('display', 'flex', 'important');
             el.style.setProperty('flex-direction', 'column', 'important');
-            el.style.setProperty('max-width', '82%', 'important');
+            el.style.setProperty('max-width', 'var(--ai-bubble-width, 82%)', 'important');
             el.style.setProperty('width', 'auto', 'important');
             if (sender === 'user') {
                 el.style.setProperty('align-self', 'flex-end', 'important');
