@@ -30,7 +30,8 @@
                                         <strong>You:</strong> {{ $entry['question'] }}
                                     </div>
                                     <div class="p-2 rounded bg-white border mt-1">
-                                        <strong>Assistant:</strong> {{ $entry['answer'] }}
+                                        <strong>Assistant:</strong> <span style="white-space:pre-wrap">{{ $entry['answer'] }}</span>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary d-block mt-2" data-reply="{{ $entry['answer'] }}" onclick="if(window.speechSynthesis){speechSynthesis.cancel(); const u=new SpeechSynthesisUtterance(this.dataset.reply); const v=speechSynthesis.getVoices().find(v=>v.localService && v.lang.startsWith('en')); if(v){u.voice=v;speechSynthesis.speak(u);}else{alert('No local speech voice available.');}}"><i class="fas fa-volume-up"></i> Read result</button>
                                     </div>
                                 </div>
                             @empty

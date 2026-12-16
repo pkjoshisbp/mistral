@@ -168,146 +168,128 @@ class MobilePersonalAssistantController extends Controller
         return response()->json(['message' => 'Settings updated successfully.']);
     }
 
-    public function trainingSamples(Request $request)
+    private function trainingProfile(Request $request): PersonalAssistantProfile
     {
-        $mode = (string) $request->query('mode', 'sentences');
-        $mode = in_array($mode, ['sentences', 'phrases', 'paragraphs'], true) ? $mode : 'sentences';
-
-        $samples = match ($mode) {
-            'phrases' => $this->phraseSamples(),
-            'paragraphs' => $this->paragraphSamples(),
-            default => $this->sentenceSamples(),
-        };
-
-        return response()->json([
-            'mode' => $mode,
-            'samples' => $samples,
-        ]);
+        abort_unless($request->user()->isCustomer() || $request->user()->isAdmin(),403);
+        $profile=$this->getOrCreateProfile($request->user());
+        abort_unless($this->buildAssistantPlanStatus($profile)['has_access']??false,403,'Assistant access is inactive.');
+        return $profile;
     }
 
-    public function saveTrainingCorrection(Request $request)
+    private function trainingState(PersonalAssistantProfile $profile): array
     {
-        $validated = $request->validate([
-            'sample_text' => 'required|string|max:5000',
-            'transcript' => 'required|string|max:5000',
-            'corrected' => 'required|string|max:5000',
-            'mode' => 'nullable|string|in:sentences,phrases,paragraphs',
-        ]);
+        $s=$profile->settings??[];
+        $mode=$s['training_mode']??'sentences';
+        $category=$s['training_category']??(!empty($s['onboarding_runs'])?'original':'general');
+        $samples=\App\Services\VoiceSampleLibrary::samples($category,$mode);
+        $verified=array_keys(array_filter($s['verified_samples']??[]));
+        $selected=$s['selected_training_text']??'';
+        if (!in_array($selected,$samples,true)) $selected=collect($samples)->first(fn($x)=>!in_array($x,$verified,true))??($samples[0]??'');
+        return ['mode'=>$mode,'category'=>$category,'samples'=>$samples,'selected'=>$selected,'verified'=>$verified,
+          'accuracy'=>\App\Services\VoiceRecognitionAccuracy::aggregate($s['onboarding_runs']??[]),
+          'local_consent'=>($s['voice_training_consent_v1']??false)===true,
+          'cloud_consent'=>($s['cloud_training_consent_v1']??false)===true,
+          'preferred_language'=>$profile->preferred_language];
+    }
 
-        /** @var User $user */
-        $user = $request->user();
-        $profile = $this->getOrCreateProfile($user);
+    public function trainingSamples(Request $request)
+    {
+        $profile=$this->trainingProfile($request);
+        $state=$this->trainingState($profile);
+        $mode=$request->query('mode',$state['mode']);
+        $category=$request->query('category',$state['category']);
+        abort_unless(in_array($mode,['sentences','phrases','paragraphs'],true)&&in_array($category,['general','original'],true),422);
+        $state['mode']=$mode;$state['category']=$category;
+        $state['samples']=\App\Services\VoiceSampleLibrary::samples($category,$mode);
+        if(!in_array($state['selected'],$state['samples'],true))$state['selected']=collect($state['samples'])->first(fn($x)=>!in_array($x,$state['verified'],true))??$state['samples'][0];
+        return response()->json($state)->header('Cache-Control','private, no-store');
+    }
 
-        $sourceText = trim((string) $validated['sample_text']);
-        $raw = trim((string) $validated['transcript']);
-        $corrected = trim((string) $validated['corrected']);
-        $mode = (string) ($validated['mode'] ?? 'sentences');
+    public function trainingPreferences(Request $request)
+    {
+        $v=$request->validate(['mode'=>'sometimes|in:sentences,phrases,paragraphs','category'=>'sometimes|in:general,original','selected'=>'sometimes|string|max:5000','local_consent'=>'sometimes|boolean','cloud_consent'=>'sometimes|boolean']);
+        $profile=$this->trainingProfile($request);
+        \Illuminate\Support\Facades\DB::transaction(function()use($profile,$v){
+            $p=PersonalAssistantProfile::whereKey($profile->id)->lockForUpdate()->firstOrFail();
+            $s=$p->settings??[];$state=$this->trainingState($p);
+            $mode=$v['mode']??$state['mode'];$category=$v['category']??$state['category'];
+            $samples=\App\Services\VoiceSampleLibrary::samples($category,$mode);
+            $selected=$v['selected']??$state['selected'];
+            if(isset($v['selected']))abort_unless(in_array($selected,$samples,true),422,'Invalid sample.');
+            if(!in_array($selected,$samples,true))$selected=collect($samples)->first(fn($x)=>!in_array($x,$state['verified'],true))??$samples[0];
+            $s['training_mode']=$mode;$s['training_category']=$category;$s['selected_training_text']=$selected;
+            foreach(['local_consent'=>'voice_training_consent_v1','cloud_consent'=>'cloud_training_consent_v1'] as $field=>$key)if(array_key_exists($field,$v)){$s[$key]=(bool)$v[$field];$s[$key.'_updated_at']=now()->toISOString();}
+            $p->settings=$s;$p->save();
+        });
+        return response()->json($this->trainingState($profile->fresh()))->header('Cache-Control','private, no-store');
+    }
 
-        $settings = is_array($profile->settings) ? $profile->settings : [];
-        $runs = $settings['onboarding_runs'] ?? [];
+    public function trainingDataset(Request $request,\App\Services\PersonalVoiceService $voice)
+    {
+        $p=$this->trainingProfile($request);
+        return response()->json($voice->request($p->user_id,'list'))->header('Cache-Control','private, no-store');
+    }
 
-        $normalizedExpected = $this->normalizeComparisonText($sourceText);
-        $normalizedCorrected = $this->normalizeComparisonText($corrected);
-        $isMatch = $normalizedExpected !== '' && $normalizedExpected === $normalizedCorrected;
-
-        $runs[] = [
-            'mode' => $mode,
-            'sample_text' => $sourceText,
-            'transcript' => $raw,
-            'corrected' => $corrected,
-            'matched' => $isMatch,
-            'created_at' => now()->toISOString(),
-        ];
-        $runs = array_slice($runs, -200);
-
-        $verified = $settings['verified_samples'] ?? [];
-        if ($isMatch) {
-            $verified[$sourceText] = true;
-        }
-
-        $corrections = is_array($profile->correction_map) ? $profile->correction_map : [];
-        if ($raw !== $corrected) {
-            $corrections[$raw] = $corrected;
-            $profile->correction_map = array_slice($corrections, -300, null, true);
-        }
-
-        $verifiedCount = count(array_filter($verified));
-        $minimumVerifiedSamples = 3;
-        $onboardingCompleted = $verifiedCount >= $minimumVerifiedSamples;
-
-        $settings['onboarding_runs'] = $runs;
-        $settings['verified_samples'] = $verified;
-        $settings['verified_sample_count'] = $verifiedCount;
-        $settings['onboarding_completed'] = $onboardingCompleted;
-        $settings['training_mode'] = $mode;
-        $settings['selected_training_text'] = $sourceText;
-
-        $profile->settings = $settings;
-        $profile->save();
-
-        return response()->json([
-            'message' => $isMatch
-                ? 'Training saved. This sample is now verified.'
-                : 'Training saved. Retry this sample until it matches exactly.',
-            'verified_sample_count' => $verifiedCount,
-            'minimum_verified_samples' => $minimumVerifiedSamples,
-            'onboarding_completed' => $onboardingCompleted,
-        ]);
+    public function deleteTrainingRecording(Request $request,string $id,\App\Services\PersonalVoiceService $voice)
+    {
+        $p=$this->trainingProfile($request);
+        abort_unless(preg_match('/^[a-f0-9]{32}$/D',$id),404);
+        return response()->json($voice->request($p->user_id,'delete',['id'=>$id]));
     }
 
     public function transcribe(Request $request, AiAgentService $aiAgentService)
     {
-        $validated = $request->validate([
-            'audio' => 'required|file|mimetypes:audio/mpeg,audio/mp4,audio/wav,audio/x-wav,audio/webm,audio/ogg|max:20480',
-            'language' => 'nullable|string|max:16',
-            'provider' => 'nullable|string|max:32',
-            'prompt' => 'nullable|string|max:2000',
-        ]);
+        $v=$request->validate(['audio'=>'required|file|max:2048','language'=>'nullable|string|max:16','sample_text'=>'nullable|string|max:5000','mode'=>'nullable|in:sentences,phrases,paragraphs','category'=>'nullable|in:general,original']);
+        $p=$this->trainingProfile($request);
+        $voice=app(\App\Services\PersonalVoiceService::class);
+        $sample=$v['sample_text']??null;
+        if($sample!==null)abort_unless(in_array($sample,\App\Services\VoiceSampleLibrary::samples($v['category']??'general',$v['mode']??'sentences'),true),422,'Invalid reading sample.');
+        try{$r=$voice->request($p->user_id,'transcribe',['language'=>$voice->language($v['language']??$p->preferred_language??'en'),'audio'=>$voice->audio($request->file('audio'))]);}
+        catch(\Throwable $e){return response()->json(['message'=>'Local transcription failed. Please retry with a short audio recording.'],422);}
+        $raw=trim($r['transcript']??'');
+        abort_if($raw==='',422,'No speech recognized.');
+        $attempt=\Illuminate\Support\Facades\Crypt::encryptString(json_encode(['user_id'=>$p->user_id,'profile_id'=>$p->id,'digest'=>hash_file('sha256',$request->file('audio')->getRealPath()),'sample'=>$sample,'raw'=>$raw,'language'=>$r['language']??'en','expires'=>time()+1800]));
+        return response()->json(['transcript'=>$raw,'edited_transcript'=>$sample!==null?$sample:$this->applyCorrectionsText($raw,$p->correction_map??[]),'provider_used'=>'local-whisper','accuracy'=>$sample!==null?\App\Services\VoiceRecognitionAccuracy::compare($sample,$raw,true):null,'attempt'=>$attempt])->header('Cache-Control','private, no-store');
+    }
 
-        /** @var User $user */
-        $user = $request->user();
-        $profile = $this->getOrCreateProfile($user);
-
-        $plan = $this->buildAssistantPlanStatus($profile);
-        if (!($plan['has_access'] ?? false)) {
-            return response()->json(['message' => $plan['message'] ?? 'Personal assistant access is inactive.'], 403);
-        }
-
-        $path = null;
-        try {
-            $file = $request->file('audio');
-            $path = $file->storeAs('tmp/personal-assistant', Str::uuid() . '.' . $file->getClientOriginalExtension(), 'local');
-            $absolutePath = storage_path('app/' . $path);
-
-            $prompt = trim((string) ($validated['prompt'] ?? ''));
-            if ($prompt === '') {
-                $prompt = $this->buildTranscriptionPrompt($profile);
+    public function saveTrainingCorrection(Request $request)
+    {
+        $v=$request->validate(['sample_text'=>'required|string|max:5000','transcript'=>'required|string|max:5000','corrected'=>'required|string|max:4000','mode'=>'required|in:sentences,phrases,paragraphs','category'=>'nullable|in:general,original','attempt'=>'required|string|max:30000','audio'=>'nullable|file|max:2048','retain_audio'=>'sometimes|boolean']);
+        $p=$this->trainingProfile($request);
+        $category=$v['category']??'general';$mode=$v['mode'];$sample=$v['sample_text'];
+        $samples=\App\Services\VoiceSampleLibrary::samples($category,$mode);
+        abort_unless(in_array($sample,$samples,true),422,'Invalid sample.');
+        try{$a=json_decode(\Illuminate\Support\Facades\Crypt::decryptString($v['attempt']),true,512,JSON_THROW_ON_ERROR);}
+        catch(\Throwable $e){abort(422,'Invalid transcription attempt. Record again.');}
+        abort_unless(($a['profile_id']??null)===$p->id&&($a['user_id']??null)===$p->user_id&&($a['sample']??null)===$sample&&($a['raw']??null)===$v['transcript']&&($a['expires']??0)>=time(),422,'Transcription attempt expired or mismatched.');
+        $key=hash('sha256',$sample.'|'.$a['digest']);
+        $score=\App\Services\VoiceRecognitionAccuracy::compare($sample,$v['transcript']);
+        $matched=(\App\Services\VoiceRecognitionAccuracy::compare($sample,$v['corrected'])['errors']??1)===0;
+        $result=\Illuminate\Support\Facades\DB::transaction(function()use($request,$v,$p,$a,$key,$score,$matched,$samples,$sample,$category,$mode){
+            $profile=PersonalAssistantProfile::whereKey($p->id)->lockForUpdate()->firstOrFail();
+            $s=$profile->settings??[];$runs=$s['onboarding_runs']??[];
+            foreach($runs as $run)if(($run['attempt_key']??'')===$key)return ['duplicate'=>true];
+            if($request->boolean('retain_audio')){
+                abort_unless(($s['voice_training_consent_v1']??false)===true,422,'Local training consent is required.');
+                abort_unless($request->hasFile('audio')&&hash_file('sha256',$request->file('audio')->getRealPath())===$a['digest'],422,'Recording does not match transcription.');
+                $voice=app(\App\Services\PersonalVoiceService::class);
+                try{$voice->request($profile->user_id,'save',['language'=>$voice->language($a['language']),'audio'=>$voice->audio($request->file('audio')),'session_id'=>(string)Str::uuid(),'mode'=>'guided','original_transcript'=>$v['transcript'],'corrected_transcript'=>$v['corrected'],'consent'=>true,'cloud_training_consent'=>($s['cloud_training_consent_v1']??false)===true]);}
+                catch(\Throwable $e){abort(422,'Recording could not be retained. Check dataset or try again.');}
             }
-
-            $result = $aiAgentService->transcribeAudio($absolutePath, [
-                'language' => $validated['language'] ?? $profile->preferred_language ?? 'en',
-                'provider' => $validated['provider'] ?? 'auto',
-                'prompt' => $prompt,
-            ]);
-
-            if (!$result || empty($result['text'])) {
-                return response()->json(['message' => 'Unable to transcribe audio right now.'], 422);
-            }
-
-            $rawText = trim((string) $result['text']);
-            $edited = $this->applyCorrectionsText($rawText, $profile->correction_map ?? []);
-
-            return response()->json([
-                'transcript' => $rawText,
-                'edited_transcript' => $edited,
-                'provider_used' => $result['provider_used'] ?? null,
-                'meta' => $result['meta'] ?? null,
-            ]);
-        } finally {
-            if ($path) {
-                Storage::disk('local')->delete($path);
-            }
-        }
+            $runs[]=['attempt_key'=>$key,'recognition_accuracy'=>$score,'mode'=>$mode,'sample_text'=>$sample,'transcript'=>$v['transcript'],'corrected'=>$v['corrected'],'matched'=>$matched,'created_at'=>now()->toISOString()];
+            $verified=$s['verified_samples']??[];
+            if($matched)$verified[$sample]=true;
+            $s['onboarding_runs']=array_slice($runs,-200);$s['verified_samples']=$verified;
+            $s['verified_sample_count']=count(array_filter($verified));$s['onboarding_completed']=$s['verified_sample_count']>=3;
+            $s['training_mode']=$mode;$s['training_category']=$category;
+            $idx=array_search($sample,$samples,true);$next=$sample;
+            for($i=1;$i<count($samples);$i++){ $candidate=$samples[($idx+$i)%count($samples)];if(empty($verified[$candidate])){$next=$candidate;break;}}
+            $s['selected_training_text']=$next;
+            if((\App\Services\VoiceRecognitionAccuracy::compare($v['corrected'],$v['transcript'])['errors']??0)>0){$map=$profile->correction_map??[];$map[$v['transcript']]=$v['corrected'];$profile->correction_map=array_slice($map,-300,null,true);}
+            $profile->settings=$s;$profile->save();
+            return ['duplicate'=>false];
+        });
+        return response()->json(array_merge($this->trainingState($p->fresh()),$result,['matched'=>$matched]))->header('Cache-Control','private, no-store');
     }
 
     public function processCommand(Request $request, AiAgentService $aiAgentService)
@@ -328,10 +310,6 @@ class MobilePersonalAssistantController extends Controller
             return response()->json(['message' => $plan['message'] ?? 'Personal assistant access is inactive.'], 403);
         }
 
-        if (!(bool) data_get($profile->settings, 'onboarding_completed', false)) {
-            return response()->json(['message' => 'Complete onboarding voice training first.'], 422);
-        }
-
         $edited = trim((string) ($validated['edited_transcript'] ?? ''));
         $input = trim((string) ($validated['input_text'] ?? ''));
         $rawTranscript = trim((string) ($validated['transcript'] ?? ''));
@@ -348,12 +326,15 @@ class MobilePersonalAssistantController extends Controller
             return ($item['role'] ?? 'user') . ': ' . ($item['text'] ?? '');
         })->values()->all();
 
-        $parsed = $aiAgentService->parseAssistantCommand($text, [
-            'language' => $profile->preferred_language ?? 'en',
-            'context' => $context,
-        ]);
-
-        $result = is_array($parsed['result'] ?? null) ? $parsed['result'] : [];
+        if (preg_match('/^(?:save (?:a )?note|add (?:a )?note|take (?:a )?note|note|remember)(?:\s*:\s*|\s+)(.+)$/isu',$text,$m)){
+            $result=['intent'=>'notes','entities'=>['content'=>trim($m[1])]];
+        } elseif(preg_match('/^(?:remind me|add (?:a )?reminder|create (?:a )?task|add (?:a )?task|send (?:an )?email|daily brief)\b/i',$text)){
+            $parsed=$aiAgentService->parseAssistantCommand($text,['language'=>$profile->preferred_language??'en','context'=>$context]);
+            $result=is_array($parsed['result']??null)?$parsed['result']:[];
+        }else{
+            $query=preg_replace('/^(?:find|search(?: for)?|show|read)(?: my)?(?: notes)?(?: about| on| for| tagged)?\s+/i','',$text);
+            $result=['intent'=>'quick_search','entities'=>['query'=>trim($query)]];
+        }
         $execution = $this->executeParsedCommand($result, $text, $user);
 
         $reply = trim((string) ($execution['reply'] ?? ($result['reply'] ?? 'I understood your request.')));
@@ -380,23 +361,6 @@ class MobilePersonalAssistantController extends Controller
             'history' => array_slice($history, -10),
         ];
 
-        if ((bool) ($validated['with_tts'] ?? false)) {
-            try {
-                $speech = $aiAgentService->synthesizeSpeech($reply, [
-                    'provider' => $profile->tts_provider ?? 'xtts',
-                    'language' => $profile->preferred_language ?? 'en',
-                ]);
-                if ($speech && !empty($speech['audio_base64'])) {
-                    $response['audio'] = [
-                        'audio_base64' => $speech['audio_base64'],
-                        'mime_type' => $speech['mime_type'] ?? 'audio/wav',
-                    ];
-                }
-            } catch (\Throwable $e) {
-                Log::warning('Mobile TTS generation failed', ['error' => $e->getMessage()]);
-            }
-        }
-
         return response()->json($response);
     }
 
@@ -418,16 +382,23 @@ class MobilePersonalAssistantController extends Controller
             $query->where('status', (string) $request->query('status'));
         }
 
-        if ($request->filled('q')) {
-            $needle = trim((string) $request->query('q'));
-            $query->where(function ($inner) use ($needle) {
-                $inner->where('title', 'like', '%' . $needle . '%')
-                    ->orWhere('content', 'like', '%' . $needle . '%');
-            });
-        }
-
         $perPage = min(100, max(10, (int) $request->query('per_page', 30)));
-        $items = $query->latest()->paginate($perPage);
+        if ($request->filled('q')) {
+            $needle=mb_strtolower(trim((string)$request->query('q')));
+            // Encrypted SQL columns cannot be searched directly. Only decrypt this owner's scoped items.
+            $page=max(1,(int)$request->query('page',1));
+            $offset=($page-1)*$perPage;
+            $matches=[];$count=0;
+            foreach($query->latest()->cursor() as $item){
+                $haystack=mb_strtolower((string)$item->title." ".(string)$item->content." ".implode(' ',(array)data_get($item->meta,'keywords',[])));
+                if(!str_contains($haystack,$needle))continue;
+                if($count >= $offset && count($matches)<$perPage)$matches[]=$item;
+                $count++;
+            }
+            $items=new \Illuminate\Pagination\LengthAwarePaginator($matches,$count,$perPage,$page,['path'=>$request->url(),'query'=>$request->query()]);
+        } else {
+            $items=$query->latest()->paginate($perPage);
+        }
 
         return response()->json($items->through(function (PersonalAssistantItem $item) {
             return $this->transformItem($item);
@@ -779,8 +750,7 @@ class MobilePersonalAssistantController extends Controller
             ];
         } catch (\Throwable $e) {
             Log::warning('Personal assistant mobile email send failed', [
-                'recipient' => $recipient,
-                'error' => $e->getMessage(),
+                'error_type' => get_class($e),
             ]);
 
             $failed = PersonalAssistantItem::create([
@@ -881,49 +851,7 @@ class MobilePersonalAssistantController extends Controller
 
     private function buildQuickSearchReply(int $userId, ?int $organizationId, string $query): string
     {
-        if ($query === '') {
-            return 'Tell me what to search in your notes, reminders, or tasks.';
-        }
-
-        $candidates = PersonalAssistantItem::query()
-            ->where('user_id', $userId)
-            ->where('organization_id', $organizationId)
-            ->latest()
-            ->limit(150)
-            ->get();
-
-        $needle = mb_strtolower(trim($query));
-        $results = $candidates->filter(function ($item) use ($needle) {
-            $title = mb_strtolower((string) ($item->title ?? ''));
-            $content = mb_strtolower((string) ($item->content ?? ''));
-            $keywords = collect((array) data_get($item->meta, 'keywords', []))
-                ->map(fn ($word) => mb_strtolower(trim((string) $word)))
-                ->filter()
-                ->all();
-
-            if (str_contains($title, $needle) || str_contains($content, $needle)) {
-                return true;
-            }
-
-            foreach ($keywords as $keyword) {
-                if ($keyword !== '' && (str_contains($keyword, $needle) || str_contains($needle, $keyword))) {
-                    return true;
-                }
-            }
-
-            return false;
-        })->take(5)->values();
-
-        if ($results->isEmpty()) {
-            return 'I could not find anything matching "' . $query . '" in your saved items.';
-        }
-
-        $lines = $results->map(function ($item) {
-            $label = strtoupper((string) $item->type);
-            return '- [' . $label . '] ' . ((string) ($item->title ?: Str::limit((string) $item->content, 60)));
-        })->implode("\n");
-
-        return "I found these matches for \"{$query}\":\n" . $lines;
+        return app(\App\Services\PersonalMemorySearch::class)->reply($query,$userId,$organizationId);
     }
 
     private function extractSearchQuery(string $text): string
@@ -1141,92 +1069,12 @@ class MobilePersonalAssistantController extends Controller
 
     private function syncPersonalItemToVector(PersonalAssistantItem $item): void
     {
-        try {
-            /** @var AiAgentService $aiAgentService */
-            $aiAgentService = app(AiAgentService::class);
-            $collectionName = $this->ensureUserMemoryCollection($aiAgentService, (int) $item->user_id);
-
-            $keywords = collect((array) data_get($item->meta, 'keywords', []))
-                ->map(fn ($word) => trim((string) $word))
-                ->filter(fn ($word) => $word !== '')
-                ->values()
-                ->all();
-
-            $contentForEmbedding = implode("\n", array_filter([
-                'Type: ' . (string) $item->type,
-                'Title: ' . (string) ($item->title ?? ''),
-                'Content: ' . (string) ($item->content ?? ''),
-                !empty($keywords) ? ('Keywords: ' . implode(', ', $keywords)) : '',
-                $item->due_at ? ('Due At: ' . $item->due_at->toDateTimeString()) : '',
-                'Status: ' . (string) ($item->status ?? 'pending'),
-            ]));
-
-            $embedding = $aiAgentService->embed($contentForEmbedding);
-            if (!$embedding || !is_array($embedding)) {
-                return;
-            }
-
-            $payload = [
-                'item_id' => 'pa_item_' . $item->id,
-                'user_id' => (int) $item->user_id,
-                'organization_id' => $item->organization_id,
-                'type' => (string) $item->type,
-                'title' => (string) ($item->title ?? ''),
-                'content' => (string) ($item->content ?? ''),
-                'status' => (string) ($item->status ?? 'pending'),
-                'due_at' => $item->due_at?->toDateTimeString(),
-                'keywords' => $keywords,
-                'source' => 'personal_assistant_mobile',
-                'updated_at' => $item->updated_at?->toDateTimeString(),
-            ];
-
-            $aiAgentService->addToQdrant($collectionName, $embedding, $payload, 9000000 + (int) $item->id);
-        } catch (\Throwable $e) {
-            Log::warning('Personal memory sync to Qdrant failed', [
-                'item_id' => $item->id,
-                'user_id' => $item->user_id,
-                'error' => $e->getMessage(),
-            ]);
-        }
+        app(\App\Services\PrivatePersonalVector::class)->sync($item);
     }
 
-    private function deletePersonalItemFromVector(int $userId, int $itemId): void
+    private function deletePersonalItemFromVector(int $userId,int $itemId): void
     {
-        try {
-            /** @var AiAgentService $aiAgentService */
-            $aiAgentService = app(AiAgentService::class);
-            $collectionName = $this->buildUserMemoryCollectionName($userId);
-            $aiAgentService->deleteDataFromQdrant($collectionName, ['pa_item_' . $itemId]);
-        } catch (\Throwable $e) {
-            Log::warning('Personal memory delete from Qdrant failed', [
-                'item_id' => $itemId,
-                'user_id' => $userId,
-                'error' => $e->getMessage(),
-            ]);
-        }
-    }
-
-    private function ensureUserMemoryCollection(AiAgentService $aiAgentService, int $userId): string
-    {
-        $collectionName = $this->buildUserMemoryCollectionName($userId);
-
-        try {
-            if (!$aiAgentService->collectionExists($collectionName)) {
-                $aiAgentService->createCollection($collectionName, 1024);
-            }
-        } catch (\Throwable $e) {
-            Log::warning('Failed to ensure user memory collection', [
-                'collection' => $collectionName,
-                'error' => $e->getMessage(),
-            ]);
-        }
-
-        return $collectionName;
-    }
-
-    private function buildUserMemoryCollectionName(int $userId): string
-    {
-        return 'pa_user_' . $userId;
+        app(\App\Services\PrivatePersonalVector::class)->delete($userId,$itemId);
     }
 
     private function transformItem(PersonalAssistantItem $item): array

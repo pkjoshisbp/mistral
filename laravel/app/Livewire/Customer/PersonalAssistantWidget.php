@@ -9,6 +9,11 @@ use Livewire\Component;
 
 class PersonalAssistantWidget extends Component
 {
+    public function boot(): void
+    {
+        abort_if(session()->has('impersonator_id'),403,'Private assistant is unavailable during administrator impersonation.');
+    }
+
     public string $message = '';
     public string $reply = '';
     public array $history = [];
@@ -40,89 +45,7 @@ class PersonalAssistantWidget extends Component
 
     private function findMemoryAnswer(string $query, int $userId, ?int $organizationId): string
     {
-        $needle = mb_strtolower($query);
-
-        $items = PersonalAssistantItem::query()
-            ->where('user_id', $userId)
-            ->where('organization_id', $organizationId)
-            ->where('type', 'memory_qa')
-            ->where('status', 'active')
-            ->latest()
-            ->limit(200)
-            ->get();
-
-        $scored = $items->map(function (PersonalAssistantItem $item) use ($needle) {
-            $title = mb_strtolower((string) ($item->title ?? ''));
-            $content = mb_strtolower((string) ($item->content ?? ''));
-            $keywords = collect((array) data_get($item->meta, 'keywords', []))
-                ->map(fn ($word) => mb_strtolower(trim((string) $word)))
-                ->filter(fn ($word) => $word !== '')
-                ->values();
-
-            $score = 0;
-            if ($title !== '' && str_contains($title, $needle)) {
-                $score += 5;
-            }
-            if ($content !== '' && str_contains($content, $needle)) {
-                $score += 2;
-            }
-            foreach ($keywords as $keyword) {
-                if ($keyword !== '' && (str_contains($keyword, $needle) || str_contains($needle, $keyword))) {
-                    $score += 3;
-                }
-            }
-
-            return [
-                'item' => $item,
-                'score' => $score,
-            ];
-        })->filter(fn ($row) => (int) $row['score'] > 0)
-            ->sortByDesc('score')
-            ->values();
-
-        if ($scored->isNotEmpty()) {
-            /** @var PersonalAssistantItem $top */
-            $top = $scored->first()['item'];
-            return trim((string) ($top->content ?: 'I found a memory match but the answer is empty.'));
-        }
-
-        $vectorReply = $this->searchVectorFallback($userId, $query);
-        if ($vectorReply !== null) {
-            return $vectorReply;
-        }
-
-        return 'I could not find an answer in your Extended Memory. Add this as a new memory entry with keywords.';
-    }
-
-    private function searchVectorFallback(int $userId, string $query): ?string
-    {
-        try {
-            $aiAgentService = app(AiAgentService::class);
-            $collectionName = 'pa_user_' . $userId;
-
-            if (!$aiAgentService->collectionExists($collectionName)) {
-                return null;
-            }
-
-            $results = $aiAgentService->enhancedSearch($collectionName, $query, 5);
-            $matches = collect((array) ($results['results'] ?? []))
-                ->filter(function ($result) {
-                    $payload = is_array($result['payload'] ?? null) ? $result['payload'] : [];
-                    return (string) ($payload['type'] ?? '') === 'memory_qa';
-                })
-                ->values();
-
-            if ($matches->isEmpty()) {
-                return null;
-            }
-
-            $payload = (array) ($matches->first()['payload'] ?? []);
-            $content = trim((string) ($payload['content'] ?? ''));
-
-            return $content !== '' ? $content : null;
-        } catch (\Throwable $e) {
-            return null;
-        }
+        return app(\App\Services\PersonalMemorySearch::class)->reply($query, $userId, $organizationId);
     }
 
     public function render()

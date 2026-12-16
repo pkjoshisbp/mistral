@@ -66,7 +66,7 @@ Route::prefix('integrations')->group(function () {
     Route::post('/webhook/shopify', [IntegrationController::class, 'shopifyWebhook'])->name('api.integrations.shopify.webhook');
 });
 
-Route::prefix('mobile-assistant')->group(function () {
+Route::prefix('mobile-assistant')->middleware(\App\Http\Middleware\BlockPersonalAssistantImpersonation::class)->group(function () {
     Route::post('/login', [MobilePersonalAssistantController::class, 'login']);
 
     Route::middleware('auth:sanctum')->group(function () {
@@ -78,6 +78,10 @@ Route::prefix('mobile-assistant')->group(function () {
 
         Route::get('/training/samples', [MobilePersonalAssistantController::class, 'trainingSamples']);
         Route::post('/training/save-correction', [MobilePersonalAssistantController::class, 'saveTrainingCorrection']);
+        Route::put('/training/preferences', [MobilePersonalAssistantController::class, 'trainingPreferences']);
+        Route::get('/training/dataset', [MobilePersonalAssistantController::class, 'trainingDataset']);
+        Route::delete('/training/dataset/{id}', [MobilePersonalAssistantController::class, 'deleteTrainingRecording']);
+
 
         Route::post('/voice/transcribe', [MobilePersonalAssistantController::class, 'transcribe']);
         Route::post('/commands/process', [MobilePersonalAssistantController::class, 'processCommand']);

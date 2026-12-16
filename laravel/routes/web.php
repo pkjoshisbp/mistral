@@ -624,6 +624,10 @@ Route::get('/admin', function () {
 
 // Admin Routes (for system administrators)
 Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(function () {
+    Route::get('/adaptive-datasets', [\App\Http\Controllers\Admin\AdaptiveDatasetController::class, 'index'])->name('adaptive-datasets');
+    Route::get('/adaptive-datasets/{user}', [\App\Http\Controllers\Admin\AdaptiveDatasetController::class, 'show'])->name('adaptive-datasets.show');
+    Route::get('/adaptive-datasets/{user}/audio/{id}', [\App\Http\Controllers\Admin\AdaptiveDatasetController::class, 'audio'])->middleware('throttle:60,1')->name('adaptive-datasets.audio');
+    Route::post('/adaptive-datasets/{user}/exclude/{id}', [\App\Http\Controllers\Admin\AdaptiveDatasetController::class, 'exclude'])->middleware('throttle:30,1')->name('adaptive-datasets.exclude');
     Route::get('/adaptive-voice', [\App\Http\Controllers\Admin\AdaptiveVoiceController::class, 'index'])->name('adaptive-voice');
     Route::post('/adaptive-voice/transcribe', [\App\Http\Controllers\Admin\AdaptiveVoiceController::class, 'transcribe'])->middleware('throttle:6,1')->name('adaptive-voice.transcribe');
     Route::post('/adaptive-voice/save', [\App\Http\Controllers\Admin\AdaptiveVoiceController::class, 'save'])->middleware('throttle:12,1')->name('adaptive-voice.save');

@@ -4288,12 +4288,10 @@ PROMPT;
 
             Log::error('Assistant command parse failed', [
                 'status' => $response->status(),
-                'body' => $response->body(),
-                'query_preview' => substr($query, 0, 200),
             ]);
             return null;
         } catch (\Exception $e) {
-            Log::error('Assistant command parse exception', ['error' => $e->getMessage()]);
+            Log::error('Assistant command parse exception', ['error_type' => get_class($e)]);
             return null;
         }
     }

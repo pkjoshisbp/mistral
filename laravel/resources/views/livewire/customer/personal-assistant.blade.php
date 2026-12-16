@@ -1,4 +1,4 @@
-<div>
+<div class="pa-page container-fluid py-3">
 
     {{-- ============================================================
          PERSONAL ASSISTANT – INTRO / GET STARTED MODAL
@@ -97,7 +97,7 @@
                                         <div class="card-body text-center">
                                             <div class="mb-3" style="font-size:2.2rem; color:#e83e8c;"><i class="fas fa-volume-up"></i></div>
                                             <h6 class="font-weight-bold">Text-to-Speech Replies</h6>
-                                            <p class="small text-muted">The assistant can read replies aloud using XTTS or multilingual TTS providers — ideal for hands-free or eyes-free situations.</p>
+                                            <p class="small text-muted">The assistant can read replies aloud using your browser — ideal for hands-free or eyes-free situations.</p>
                                         </div>
                                     </div>
                                 </div>
@@ -347,7 +347,7 @@
     {{-- / intro modal --}}
 
     {{-- Page header bar with help button --}}
-    <div class="d-flex align-items-center justify-content-between mb-3 p-3 rounded" style="background:linear-gradient(135deg,#e8f4fd,#d1ecf1);">
+    <div class="d-flex flex-wrap gap-2 align-items-center justify-content-between mb-3 p-3 rounded" style="background:linear-gradient(135deg,#e8f4fd,#d1ecf1);">
         <div>
             <h5 class="mb-1 text-dark font-weight-bold"><i class="fas fa-robot mr-2 text-info"></i> AI Personal Assistant</h5>
             <p class="mb-0 small text-muted">Voice &amp; text commands · Notes · Reminders · Tasks · Voice training</p>
@@ -377,9 +377,14 @@
         </div>
     @endif
 
-    <div class="row">
-        <div class="col-lg-5 mb-3">
-            <div class="card mb-3">
+    <nav class="pa-mobile-nav" aria-label="Personal assistant sections">
+        @foreach(['assistant'=>['comment','Assistant'],'notes'=>['sticky-note','Notes'],'training'=>['microphone','Training'],'progress'=>['chart-bar','Progress'],'settings'=>['cog','Settings']] as $tab=>[$icon,$label])
+            <button type="button" data-pa-tab="{{ $tab }}" aria-pressed="false"><i class="fas fa-{{ $icon }}" aria-hidden="true"></i><span>{{ $label }}</span></button>
+        @endforeach
+    </nav>
+    <div class="row pa-main-row">
+        <div class="col-lg-5 mb-3 pa-section-column">
+            <div class="card mb-3 pa-panel-settings">
                 <div class="card-header">
                     <h5 class="mb-0"><i class="fas fa-user-cog mr-2"></i> Voice Profile</h5>
                 </div>
@@ -396,12 +401,8 @@
                     </div>
 
                     <div class="form-group mb-3">
-                        <label>TTS Provider</label>
-                        <select class="form-control" wire:model="ttsProvider">
-                            <option value="xtts">XTTS v2 (Primary)</option>
-                            <option value="indic">Indic TTS</option>
-                            <option value="auto">Auto</option>
-                        </select>
+                        <label>Voice output</label>
+                        <p class="small text-muted mb-0">Read results using a local browser speech voice, when available.</p>
                     </div>
 
                     <div class="form-group mb-3">
@@ -414,13 +415,18 @@
                         <textarea class="form-control" rows="4" wire:model="correctionMapText" placeholder="woodin => wooden&#10;calender => calendar"></textarea>
                     </div>
 
+                    <hr>
+                    <h6>Training consent</h6>
+                    <label class="d-block small"><input type="checkbox" wire:model.live="voiceTrainingConsent"> Retain approved training recordings and transcripts for personalized training and authorized administrator review.</label>
+                    <label class="d-block small"><input type="checkbox" wire:model.live="cloudTrainingConsent"> Also allow approved recordings to be transferred to RunPod in Europe for personalized training.</label>
+                    <p class="small text-muted">Changes apply to future saves. Delete earlier recordings in Progress.</p>
                     <button type="button" class="btn btn-primary" wire:click="saveProfile">
                         <i class="fas fa-save mr-1"></i> Save Profile
                     </button>
                 </div>
             </div>
 
-            <div class="card">
+            <div class="card pa-panel-training">
                 <div class="card-header d-flex justify-content-between align-items-center">
                     <h5 class="mb-0"><i class="fas fa-graduation-cap mr-2"></i> Onboarding & Voice Training</h5>
                     <span class="badge {{ $onboardingCompleted ? 'bg-success' : 'bg-warning text-dark' }}">
@@ -428,52 +434,79 @@
                     </span>
                 </div>
                 <div class="card-body">
-                    <div class="alert alert-light border">
+                    <div class="alert alert-light border pa-desktop-training-intro">
                         <strong>Progress:</strong> {{ $verifiedSampleCount }} / {{ $minimumVerifiedSamples }} verified samples.
-                        <br><small>Read the selected sample, transcribe, correct, and save. You can retry unlimited times.</small>
+                        <br><small>Read naturally, then transcribe. Exact matches are verified automatically. Confirm any corrections before continuing.</small>
                     </div>
 
+                    <div class="pa-mobile-training-heading">
+                        @php($samplePosition = array_search($selectedTrainingText, $this->currentTrainingSamples, true))
+                        <strong>Sample {{ $samplePosition === false ? 0 : $samplePosition+1 }} of {{ count($this->currentTrainingSamples) }}</strong>
+                        <small>{{ ucfirst($trainingCategory === 'original' ? 'original / technical' : $trainingCategory) }} · {{ ucfirst($trainingMode) }}</small>
+                        <button type="button" class="btn btn-sm btn-outline-secondary" data-pa-browse>Browse / change samples</button>
+                    </div>
+                    <div class="pa-training-browser">
+                    <div class="form-group mb-3">
+                        <label>Reading library</label>
+                        <div class="btn-group pa-training-modes w-100" role="group" aria-label="Reading library">
+                            <button type="button" class="btn {{ $trainingCategory === 'general' ? 'btn-primary' : 'btn-outline-primary' }}" wire:click="setTrainingCategory('general')">General</button>
+                            <button type="button" class="btn {{ $trainingCategory === 'original' ? 'btn-primary' : 'btn-outline-primary' }}" wire:click="setTrainingCategory('original')">Original / Technical</button>
+                        </div>
+                        <small class="text-muted">General includes everyday life, interesting facts, motivation, travel and professional conversations. Your recorded audio and verified progress are retained when switching libraries.</small>
+                    </div>
                     <div class="form-group mb-3">
                         <label>Training Mode</label>
-                        <div class="btn-group w-100" role="group">
+                        <div class="btn-group pa-training-modes w-100" role="group">
                             <button type="button" class="btn {{ $trainingMode === 'sentences' ? 'btn-primary' : 'btn-outline-primary' }}" wire:click="setTrainingMode('sentences')">Sentences</button>
                             <button type="button" class="btn {{ $trainingMode === 'phrases' ? 'btn-primary' : 'btn-outline-primary' }}" wire:click="setTrainingMode('phrases')">Words / Phrases</button>
                             <button type="button" class="btn {{ $trainingMode === 'paragraphs' ? 'btn-primary' : 'btn-outline-primary' }}" wire:click="setTrainingMode('paragraphs')">Paragraphs</button>
                         </div>
                     </div>
 
+                    <div class="form-group mb-3">
+                        <label>Provided Text Samples <small class="text-muted">({{ count(array_intersect($this->currentTrainingSamples, $verifiedTrainingTexts)) }} / {{ count($this->currentTrainingSamples) }} verified)</small></label>
+                        <div id="pa-training-sample-list" data-selected="{{ hash('sha256', $trainingMode.'|'.$selectedTrainingText) }}" class="border rounded pa-training-sample-list">
+                            @foreach($this->currentTrainingSamples as $sample)
+                                @php($verified = in_array($sample, $verifiedTrainingTexts, true))
+                                <button
+                                    type="button"
+                                    wire:key="pa-sample-{{ hash('sha256', $trainingMode.'|'.$sample) }}"
+                                    class="btn btn-sm w-100 text-left pa-sample-button {{ $selectedTrainingText === $sample ? 'btn-info' : 'btn-outline-secondary' }}"
+                                    data-active="{{ $selectedTrainingText === $sample ? 'true' : 'false' }}"
+                                    aria-current="{{ $selectedTrainingText === $sample ? 'true' : 'false' }}"
+                                    wire:click="selectTrainingText(@js($sample))"
+                                >
+                                    <span class="pa-sample-number">{{ $loop->iteration }}.</span>
+                                    <span class="pa-sample-preview">{{ $sample }}</span>
+                                    @if($verified)<i class="fas fa-check-circle {{ $selectedTrainingText === $sample ? 'text-white' : 'text-success' }}" title="Verified" aria-label="Verified"></i>@endif
+                                </button>
+                            @endforeach
+                        </div>
+                        <small class="text-muted">The list follows your current sample. Full reading text is shown below.</small>
+                    </div>
+
+                    </div>
                     @if($onboardingStatus)
                         <div class="alert alert-info py-2">
                             <strong>Status:</strong> {{ $onboardingStatus }}
                         </div>
                     @endif
 
-                    <div class="form-group mb-3">
-                        <label>Provided Text Samples</label>
-                        <div style="max-height: 180px; overflow-y: auto;" class="border rounded p-2">
-                            @foreach($this->currentTrainingSamples as $sample)
-                                <button
-                                    type="button"
-                                    class="btn btn-sm w-100 text-start mb-2 {{ $selectedTrainingText === $sample ? 'btn-info' : 'btn-outline-secondary' }}"
-                                    wire:click="selectTrainingText(@js($sample))"
-                                >
-                                    {{ $sample }}
-                                </button>
-                            @endforeach
-                        </div>
-                    </div>
-
-                    <div class="form-group mb-2">
-                        <label>Selected Text to Read</label>
-                        <div class="border rounded p-2 bg-light">{{ $selectedTrainingText ?: 'Select a sample above.' }}</div>
+                    <div id="pa-selected-reading" class="form-group mb-2">
+                        <label>Read aloud naturally</label>
+                        <div class="border rounded p-2 bg-light pa-reading-text">{{ $selectedTrainingText ?: 'Select a sample above.' }}</div>
                     </div>
 
                     <input id="onboardingAudioInput" type="file" class="d-none" wire:model="onboardingAudioFile" accept="audio/*">
-                    <div class="d-flex flex-wrap gap-2 mb-2">
-                        <button type="button" class="btn btn-outline-danger" onclick="startPaRecording('onboarding')" @if(!$hasAssistantAccess) disabled @endif>
+                    <div class="pa-mobile-record">
+                        <button type="button" id="pa-mobile-mic" class="btn btn-danger" onclick="togglePaTrainingMic()" @if(!$hasAssistantAccess) disabled @endif aria-label="Start recording"><i class="fas fa-microphone"></i></button>
+                        <small id="pa-mobile-mic-label" wire:ignore>Tap to record</small>
+                    </div>
+                    <div class="d-flex flex-wrap gap-2 mb-2 pa-training-actions">
+                        <button type="button" class="btn btn-outline-danger pa-desktop-mic" onclick="startPaRecording('onboarding')" @if(!$hasAssistantAccess) disabled @endif>
                             <i class="fas fa-microphone mr-1"></i> Start Mic
                         </button>
-                        <button type="button" class="btn btn-outline-secondary" onclick="stopPaRecording('onboarding')" @if(!$hasAssistantAccess) disabled @endif>
+                        <button type="button" class="btn btn-outline-secondary pa-desktop-mic" onclick="stopPaRecording('onboarding')" @if(!$hasAssistantAccess) disabled @endif>
                             <i class="fas fa-stop mr-1"></i> Stop
                         </button>
                         <button type="button" class="btn btn-outline-dark" onclick="document.getElementById('onboardingAudioInput').click()" @if(!$hasAssistantAccess) disabled @endif>
@@ -484,58 +517,161 @@
                         </button>
                     </div>
                     <div class="d-flex align-items-center gap-2 mb-2">
-                        <span id="pa-onboarding-live-indicator" class="badge bg-danger d-none pa-mic-live">
+                        <span id="pa-onboarding-live-indicator" wire:ignore class="badge bg-danger d-none pa-mic-live">
                             <span class="pa-mic-dot"></span> Recording
                         </span>
-                        <small id="pa-onboarding-recording-status" class="text-muted mb-0">Mic idle.</small>
+                        <small id="pa-onboarding-recording-status" wire:ignore class="text-muted mb-0" role="status">Mic idle.</small>
                     </div>
+                    <div wire:loading wire:target="onboardingAudioFile,transcribeOnboardingSample" class="small text-primary mb-2"><i class="fas fa-spinner fa-spin mr-1"></i> Processing audio…</div>
                     @error('onboardingAudioFile') <small class="text-danger d-block mb-2">{{ $message }}</small> @enderror
 
-                    <div class="form-group mb-2">
+                    <div class="form-group mb-2 {{ !$onboardingTranscript ? 'pa-empty-transcript' : '' }}">
                         <label>Sample Transcript</label>
                         <textarea class="form-control" rows="2" wire:model="onboardingTranscript" readonly></textarea>
                     </div>
 
-                    <div class="form-group mb-2">
-                        <label>Edit / Correct</label>
-                        <textarea class="form-control" rows="2" wire:model="onboardingEditedTranscript"></textarea>
+                    @if(!empty($recognitionAccuracy))
+                        <div class="border rounded p-3 mb-3" style="background:#f8fafc">
+                            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                                <div><strong>Recognition accuracy</strong><div class="small text-muted">Compared with selected reading text</div></div>
+                                <strong class="h3 mb-0 {{ $recognitionAccuracy['errors'] === 0 ? 'text-success' : 'text-primary' }}">{{ $recognitionAccuracy['accuracy'] }}%</strong>
+                            </div>
+                            <div class="progress my-2" style="height:7px"><div class="progress-bar {{ $recognitionAccuracy['errors'] === 0 ? 'bg-success' : 'bg-primary' }}" style="width:{{ $recognitionAccuracy['accuracy'] }}%"></div></div>
+                            <div class="row text-center small">
+                                <div class="col-4">Incorrect<br><strong>{{ $recognitionAccuracy['substitutions'] }}</strong></div>
+                                <div class="col-4">Missing<br><strong>{{ $recognitionAccuracy['deletions'] }}</strong></div>
+                                <div class="col-4">Additional<br><strong>{{ $recognitionAccuracy['insertions'] }}</strong></div>
+                            </div>
+                            <div class="small mt-2 {{ $recognitionAccuracy['errors'] === 0 ? 'text-success' : 'text-muted' }}">
+                                {{ $recognitionAccuracy['errors'] === 0 ? 'No word errors detected. Automatically verified if you read it exactly.' : 'Review the transcript against what you actually spoke.' }}
+                            </div>
+                            <small class="text-muted">Ignores capitalization, punctuation and supported number formats. Not a confidence score.</small>
+                            @if($recognitionAccuracy['errors'] > 0 && !empty($recognitionAccuracy['alignment']))
+                                <div class="border-top pt-3 mt-3">
+                                    <strong class="d-block mb-2">Word-by-word comparison</strong>
+                                    <div class="small mb-2 d-flex flex-wrap" style="gap:.5rem">
+                                        <span class="badge badge-danger">Incorrect</span>
+                                        <span class="badge badge-warning">Extra</span>
+                                        <span class="badge badge-secondary">Missing</span>
+                                        <span class="badge badge-success">Expected word</span>
+                                    </div>
+                                    <div class="rounded border bg-white p-2 mb-2" style="line-height:2;overflow-wrap:anywhere">
+                                        <div class="small text-muted font-weight-bold">Expected reading</div>
+                                        @foreach($recognitionAccuracy['alignment'] as $word)
+                                            @if($word['type']==='match')<span>{{ $word['expected'] }}</span>
+                                            @elseif($word['type']==='substitution')<span class="badge badge-success" style="font-size:inherit;white-space:normal" title="Expected word">{{ $word['expected'] }}</span>
+                                            @elseif($word['type']==='deletion')<span class="badge badge-secondary" style="font-size:inherit;white-space:normal;text-decoration:line-through" title="Missing from transcription">{{ $word['expected'] }}</span>
+                                            @endif
+                                        @endforeach
+                                    </div>
+                                    <div class="rounded border bg-white p-2 mb-2" style="line-height:2;overflow-wrap:anywhere">
+                                        <div class="small text-muted font-weight-bold">Whisper recognized</div>
+                                        @foreach($recognitionAccuracy['alignment'] as $word)
+                                            @if($word['type']==='match')<span>{{ $word['recognized'] }}</span>
+                                            @elseif($word['type']==='substitution')<span class="badge badge-danger" style="font-size:inherit;white-space:normal" title="Expected: {{ $word['expected'] }}">{{ $word['recognized'] }}</span>
+                                            @elseif($word['type']==='insertion')<span class="badge badge-warning" style="font-size:inherit;white-space:normal" title="Extra word">{{ $word['recognized'] }}</span>
+                                            @elseif($word['type']==='deletion')<span class="badge badge-secondary" style="font-size:inherit;white-space:normal" title="Missing: {{ $word['expected'] }}">[{{ $word['expected'] }} missing]</span>
+                                            @endif
+                                        @endforeach
+                                    </div>
+                                    <div class="small text-muted">Comparison uses normalized words; the original transcript above is unchanged. Correct the text to match what you actually said, even if you read something differently.</div>
+                                </div>
+                            @endif
+
+                        </div>
+                    @endif
+                    @if($onboardingTranscript && ($recognitionAccuracy['errors'] ?? -1) !== 0)
+                        <div class="border rounded p-2 mb-3">
+                            <label>Suggested training transcript</label>
+                            @if($editingGuidedTranscript)
+                                <textarea class="form-control" rows="4" wire:model="onboardingEditedTranscript"></textarea>
+                                <small class="text-muted">Enter the words you actually spoke, not what you intended to say.</small>
+                            @else
+                                <div class="bg-light rounded p-2">{{ $onboardingEditedTranscript }}</div>
+                                <small class="d-block text-muted mt-1">Filled from the reading sample. Confirm only if you actually read these words.</small>
+                                <button type="button" class="btn btn-outline-secondary btn-sm mt-2" wire:click="editGuidedTranscript">I spoke differently — Edit</button>
+                            @endif
+                        </div>
+                    @endif
+                    @if($onboardingTranscript)
+                    <details class="pa-training-consent mb-2" @if(!$voiceTrainingConsent) open @endif>
+                    <summary class="small">Training consent · {{ $voiceTrainingConsent ? ($cloudTrainingConsent ? 'Local + RunPod' : 'Local only') : 'Not selected' }}</summary>
+                    <div class="form-check mb-2">
+                        <input class="form-check-input" type="checkbox" id="paTrainingConsent" wire:model.live="voiceTrainingConsent">
+                        <label class="form-check-label small" for="paTrainingConsent">I agree to retain this recording and corrected text for my personalized speech recognition training, including review by authorized training administrators. Avoid recording sensitive information. I can delete saved samples below.</label>
+                    </div>
+                    <div class="form-check mb-2">
+                        <input class="form-check-input" type="checkbox" id="paCloudConsentguided" wire:model.live="cloudTrainingConsent">
+                        <label class="form-check-label small" for="paCloudConsentguided">Optional: I also agree to transfer this recording and transcript to our RunPod GPU in Europe for personalized speech-recognition training. Do not include confidential information. Local-only storage is available if unchecked.</label>
+                    </div>
+                    </details>
+                    <button type="button" class="btn btn-outline-secondary btn-sm mb-2" wire:click="retryGuidedSample" wire:loading.attr="disabled">Record again</button>
+                    <button type="button" class="btn btn-success mb-2 pa-save-next" wire:click="finishGuidedSample" wire:loading.attr="disabled" @if(!$hasAssistantAccess) disabled @endif>
+                        <i class="fas fa-check mr-1"></i> {{ ($recognitionAccuracy['errors'] ?? -1) === 0 ? 'Save & Next' : ($editingGuidedTranscript ? 'Confirm actual words & Next' : 'I read correctly — Save & Next') }}
+                    </button>
+                    <small class="d-block text-muted mb-2">Your choices are remembered for future recordings. Change them at any time. Audio is retained only when local training consent is selected. Unchecking consent affects future saves, not previously saved recordings.</small>
+                    @endif
+                    <button type="button" class="btn btn-outline-secondary btn-sm mb-2" wire:click="skipGuidedSample" wire:loading.attr="disabled">Skip / Next sample</button>
+
+                </div>
+            </div>
+            <div class="card mt-3 pa-panel-progress">
+                <div class="card-header"><h5 class="mb-0">Training progress</h5></div>
+                <div class="card-body">
+                    <p><strong>{{ $verifiedSampleCount }}</strong> verified reading samples</p>
+                    @if(($recognitionSummary['samples'] ?? 0) > 0)
+                        <div class="alert alert-light border py-2">
+                            <strong>Overall recognition accuracy: {{ $recognitionSummary['accuracy'] }}%</strong>
+                            <div class="small text-muted">{{ $recognitionSummary['samples'] }} saved reading attempts · {{ $recognitionSummary['words'] }} normalized reference words · {{ $recognitionSummary['errors'] }} word errors. Based on the most recent 200 saved attempts, before corrections.</div>
+                        </div>
+                    @endif
+                    @if($voiceDatasetStatus)<div class="alert alert-info py-2">{{ $voiceDatasetStatus }}</div>@endif
+                    <div class="border rounded p-2 mb-2">
+                        <strong>Training dataset:</strong> {{ $voiceDataset['count'] ?? 0 }} recordings / {{ round(($voiceDataset['seconds'] ?? 0)/60,1) }} minutes
+                        @php($readiness=$voiceDataset['readiness']??[])
+                        <div class="small text-muted mt-2">RunPod preparation: {{ $readiness['clips']??0 }}/40 eligible clips · {{ round(($readiness['seconds']??0)/60,1) }}/10 minutes · {{ $readiness['days']??0 }}/5 recording days. Only cloud-consented eligible samples count. Final dataset validation is required.</div>
+                        <div style="max-height:180px;overflow-y:auto">
+                            @foreach(($voiceDataset['recordings'] ?? []) as $sample)
+                                <div class="d-flex align-items-center justify-content-between border-bottom py-1" wire:key="voice-{{ $sample['id'] }}">
+                                    <small>{{ \Illuminate\Support\Str::limit($sample['corrected_transcript'],70) }}</small>
+                                    <button type="button" class="btn btn-sm btn-outline-danger" wire:click="deleteVoiceDatasetSample('{{ $sample['id'] }}')" wire:confirm="Delete this training recording?">Delete</button>
+                                </div>
+                            @endforeach
+                        </div>
                     </div>
 
-                    <button type="button" class="btn btn-success" wire:click="saveOnboardingCorrection" wire:loading.attr="disabled" @if(!$hasAssistantAccess) disabled @endif>
-                        <i class="fas fa-check mr-1"></i> Save Correction
-                    </button>
                 </div>
             </div>
         </div>
 
-        <div class="col-lg-7 mb-3">
+        <div class="col-lg-7 mb-3 pa-section-column">
             @if(!$onboardingCompleted)
-                <div class="alert alert-info">
-                    <strong>Assistant Console Locked</strong><br>
-                    Complete onboarding voice training ({{ $minimumVerifiedSamples }} verified samples) to unlock full command mode.
+                <div class="alert alert-info pa-panel-assistant">
+                    <strong>Optional voice training</strong><br>
+                    You can use the assistant now. Voice training is optional.
                 </div>
             @endif
 
-            <div class="card">
+            <div class="card pa-panel-assistant">
                 <div class="card-header">
                     <h5 class="mb-0"><i class="fas fa-microphone-alt mr-2"></i> Assistant Console</h5>
                 </div>
                 <div class="card-body">
                     <input id="commandAudioInput" type="file" class="d-none" wire:model="audioFile" accept="audio/*">
                     <div class="d-flex flex-wrap gap-2 mb-2">
-                        <button type="button" class="btn btn-outline-danger" onclick="startPaRecording('command')" @if(!$hasAssistantAccess || !$onboardingCompleted) disabled @endif>
+                        <button type="button" class="btn btn-outline-danger" onclick="startPaRecording('command')" @if(!$hasAssistantAccess) disabled @endif>
                             <i class="fas fa-microphone mr-1"></i> Start Mic
                         </button>
-                        <button type="button" class="btn btn-outline-secondary" onclick="stopPaRecording('command')" @if(!$hasAssistantAccess || !$onboardingCompleted) disabled @endif>
+                        <button type="button" class="btn btn-outline-secondary" onclick="stopPaRecording('command')" @if(!$hasAssistantAccess) disabled @endif>
                             <i class="fas fa-stop mr-1"></i> Stop
                         </button>
-                        <button type="button" class="btn btn-outline-dark" onclick="document.getElementById('commandAudioInput').click()" @if(!$hasAssistantAccess || !$onboardingCompleted) disabled @endif>
+                        <button type="button" class="btn btn-outline-dark" onclick="document.getElementById('commandAudioInput').click()" @if(!$hasAssistantAccess) disabled @endif>
                             <i class="fas fa-upload mr-1"></i> Use Audio File
                         </button>
-                        <button type="button" class="btn btn-outline-primary" wire:click="transcribeVoice" wire:loading.attr="disabled" @if(!$hasAssistantAccess || !$onboardingCompleted) disabled @endif>
+                        <button type="button" class="btn btn-outline-primary" wire:click="transcribeVoice" wire:loading.attr="disabled" @if(!$hasAssistantAccess) disabled @endif>
                             <i class="fas fa-wave-square mr-1"></i> Transcribe
                         </button>
-                        <button type="button" class="btn btn-success" wire:click="processCommand" wire:loading.attr="disabled" @if(!$hasAssistantAccess || !$onboardingCompleted) disabled @endif>
+                        <button type="button" class="btn btn-success" wire:click="processCommand" wire:loading.attr="disabled" @if(!$hasAssistantAccess) disabled @endif>
                             <i class="fas fa-play mr-1"></i> Run Command
                         </button>
                     </div>
@@ -563,9 +699,22 @@
                         <textarea class="form-control" rows="3" wire:model="editedTranscript"></textarea>
                     </div>
 
+                    @if($transcript)
+                        <div class="form-check mb-2">
+                            <input class="form-check-input" type="checkbox" id="paDictationConsent" wire:model.live="voiceTrainingConsent">
+                            <label class="form-check-label small" for="paDictationConsent">Retain this recording and corrected text for my personalized speech recognition training, including review by authorized training administrators.</label>
+                        </div>
+                    <div class="form-check mb-2">
+                        <input class="form-check-input" type="checkbox" id="paCloudConsentdictation" wire:model.live="cloudTrainingConsent">
+                        <label class="form-check-label small" for="paCloudConsentdictation">Optional: I also agree to transfer this recording and transcript to our RunPod GPU in Europe for personalized speech-recognition training. Do not include confidential information. Local-only storage is available if unchecked.</label>
+                    </div>
+                        <small class="d-block text-muted mb-2">Your choices are remembered. Ordinary voice commands are not saved as training data unless you use the save button below.</small>
+                        <button type="button" class="btn btn-outline-primary btn-sm mb-2" wire:click="saveVoiceDatasetSample('dictation')" wire:loading.attr="disabled">Save corrected recording for training</button>
+                        @if($voiceDatasetStatus)<small class="d-block mb-2">{{ $voiceDatasetStatus }}</small>@endif
+                    @endif
                     <div class="alert alert-info">
-                        <strong>Assistant Reply:</strong><br>
-                        {{ $assistantReply ?: 'No response yet.' }}
+                        <strong>Assistant Reply:</strong><br><span style="white-space:pre-wrap">
+                        {{ $assistantReply ?: 'No response yet.' }}</span>
                     </div>
 
                     @if($actionStatus)
@@ -574,16 +723,14 @@
                         </div>
                     @endif
 
-                    @if($audioReplyBase64)
-                        <audio controls class="w-100">
-                            <source src="data:{{ $audioReplyMimeType }};base64,{{ $audioReplyBase64 }}" type="{{ $audioReplyMimeType }}">
-                            Your browser does not support audio playback.
-                        </audio>
+                    @if($assistantReply)
+                        <button type="button" class="btn btn-outline-primary btn-sm" onclick="if(window.speechSynthesis){speechSynthesis.cancel(); const u=new SpeechSynthesisUtterance(this.dataset.reply); u.lang=this.dataset.lang; const v=speechSynthesis.getVoices().find(v=>v.localService && v.lang.startsWith(u.lang)); if(v){u.voice=v; speechSynthesis.speak(u);}else{alert('No local speech voice available for this language.');}}" data-reply="{{ $assistantReply }}" data-lang="{{ $preferredLanguage }}"><i class="fas fa-volume-up"></i> Read result</button>
+                        <button type="button" class="btn btn-outline-secondary btn-sm" onclick="window.speechSynthesis?.cancel()">Stop reading</button>
                     @endif
                 </div>
             </div>
 
-            <div class="card mt-3">
+            <div class="card mt-3 pa-panel-assistant">
                 <div class="card-header">
                     <h6 class="mb-0"><i class="fas fa-history mr-2"></i> Recent Voice Interaction</h6>
                 </div>
@@ -600,7 +747,7 @@
                 </div>
             </div>
 
-            <div class="card mt-3">
+            <div class="card mt-3 pa-panel-notes">
                 <div class="card-header">
                     <h6 class="mb-0"><i class="fas fa-tasks mr-2"></i> Saved Items (MySQL Memory: Notes, Dictation, Reminders, Tasks)</h6>
                 </div>
@@ -697,6 +844,59 @@
 
     @once
         <style>
+            .pa-page { min-width: 0; overflow-wrap: anywhere; }
+            .pa-mobile-nav,.pa-mobile-training-heading,.pa-mobile-record {display:none}
+            @media(max-width:991.98px){
+                .pa-page {padding-bottom:calc(84px + env(safe-area-inset-bottom));}
+                .pa-mobile-nav {display:flex;position:fixed;bottom:0;left:0;right:0;z-index:1035;background:#fff;border-top:1px solid #ddd;padding:6px 4px calc(6px + env(safe-area-inset-bottom));box-shadow:0 -2px 12px #0001;}
+                .pa-mobile-nav button {flex:1;min-width:0;border:0;background:transparent;color:#64748b;display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;padding:6px 0;}
+                .pa-mobile-nav button i {font-size:19px;}
+                .pa-mobile-nav button[aria-pressed=true] {color:#1769aa;font-weight:700;background:#edf5ff;border-radius:8px;}
+                body[data-pa-tab] .pa-main-row .card,body[data-pa-tab] .pa-main-row > div > .alert {display:none}
+                body[data-pa-tab=assistant] .pa-main-row .pa-panel-assistant,body[data-pa-tab=notes] .pa-main-row .pa-panel-notes,body[data-pa-tab=training] .pa-main-row .pa-panel-training,body[data-pa-tab=progress] .pa-main-row .pa-panel-progress,body[data-pa-tab=settings] .pa-main-row .pa-panel-settings {display:block}
+                body[data-pa-tab=assistant] .pa-section-column:first-child,body[data-pa-tab=notes] .pa-section-column:first-child,body[data-pa-tab=training] .pa-section-column:last-child,body[data-pa-tab=progress] .pa-section-column:last-child,body[data-pa-tab=settings] .pa-section-column:last-child {display:none}
+                .pa-mobile-training-heading {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:12px}
+                .pa-mobile-training-heading small {color:#64748b}
+                .pa-training-browser {display:none}
+                body.pa-browse-open .pa-training-browser {display:block}
+                .pa-desktop-training-intro,.pa-empty-transcript {display:none}
+                .pa-mobile-record {display:flex;flex-direction:column;align-items:center;gap:8px;margin:16px 0;}
+                #pa-mobile-mic {width:72px;height:72px;border-radius:50%;font-size:30px;}
+                .pa-training-actions .pa-desktop-mic {display:none}
+                .pa-training-actions {justify-content:center}
+                .pa-reading-text {font-size:17px;line-height:1.65;padding:16px!important}
+                .pa-save-next {width:100%;min-height:44px}
+                .pa-panel-notes .card-body {max-height:none!important}
+            }
+            .pa-page .card, .pa-page .card-body, .pa-page .d-flex > div { min-width: 0; }
+            .pa-page .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+            .pa-page .badge { max-width: 100%; white-space: normal; }
+            .pa-page .pa-training-sample-list {
+                height: 256px; overflow-y: auto; overflow-x: hidden;
+                padding: 4px; overscroll-behavior-y: contain;
+                scrollbar-gutter: stable; overflow-anchor: none;
+            }
+            .pa-page .pa-sample-button {
+                text-align: left; display: flex; align-items: center;
+                gap: .45rem; height: 58px; margin-bottom: 4px; overflow: hidden;
+            }
+            .pa-page .pa-sample-number { flex: 0 0 1.6rem; font-weight: 600; }
+            .pa-page .pa-sample-preview {
+                min-width: 0; flex: 1; display: -webkit-box;
+                -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+                overflow: hidden; line-height: 1.35;
+            }
+            .pa-page #pa-selected-reading { scroll-margin-top: 90px; }
+            .pa-page .pa-training-modes { flex-wrap: wrap; gap: .25rem; }
+            .pa-page .pa-training-modes > .btn { flex: 1 1 6rem; margin-left: 0; border-radius: .25rem; }
+            .pa-page .card-body input, .pa-page .card-body select, .pa-page .card-body textarea { min-width: 0; max-width: 100%; }
+            @media (max-width: 575.98px) {
+                .pa-page { padding-left: .5rem; padding-right: .5rem; }
+                .pa-page .card-body { padding: .75rem; }
+                .pa-page .modal-body .tab-content { padding-left: .75rem !important; padding-right: .75rem !important; }
+                .pa-page .modal-header, .pa-page .modal-footer { flex-wrap: wrap; gap: .5rem; }
+            }
+
             .pa-mic-live {
                 display: inline-flex;
                 align-items: center;
@@ -719,11 +919,96 @@
             }
         </style>
         <script>
+            // Follow selection changes after Livewire has updated the DOM.
+            (() => {
+                let previousSelection = null;
+                let pending = false;
+                function followSelection() {
+                    pending = false;
+                    const list = document.getElementById('pa-training-sample-list');
+                    if (!list) { previousSelection = null; return; }
+                    const key = list.dataset.selected;
+                    if (key === previousSelection) return;
+                    const active = list.querySelector('[data-active="true"]');
+                    if (!active) return;
+                    const initial = previousSelection === null;
+                    previousSelection = key;
+                    const behavior = initial || window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+                    // Keep one preceding sample and two following samples visible where possible.
+                    const offset = active.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+                    list.scrollTo({top: Math.max(0, offset - active.offsetHeight - 8), behavior});
+                    if (!initial) {
+                        const reading = document.getElementById('pa-selected-reading');
+                        if (reading) {
+                            const rect = reading.getBoundingClientRect();
+                            if (rect.top < 80 || rect.top > window.innerHeight - 120) {
+                                reading.scrollIntoView({block:'start', inline:'nearest', behavior});
+                            }
+                        }
+                    }
+                }
+                function schedule() {
+                    if (pending) return;
+                    pending = true;
+                    requestAnimationFrame(followSelection);
+                }
+                function init() {
+                    const page = document.querySelector('.pa-page');
+                    if (!page) return;
+                    new MutationObserver(schedule).observe(page, {
+                        subtree:true, childList:true, attributes:true,
+                        attributeFilter:['data-selected','data-active']
+                    });
+                    schedule();
+                }
+                if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded',init,{once:true});
+                else init();
+            })();
+
+            (() => {
+                const apply = () => {
+                    const tab = document.body.dataset.paTab || 'assistant';
+                    document.body.dataset.paTab = tab;
+                    document.querySelectorAll('.pa-mobile-nav button[data-pa-tab]').forEach(b => { const pressed=String(b.dataset.paTab===tab); if(b.getAttribute('aria-pressed')!==pressed)b.setAttribute('aria-pressed',pressed); });
+                };
+                function init() {
+                    if (!document.querySelector('.pa-page')) return;
+                    try {document.body.dataset.paTab=sessionStorage.getItem('pa-mobile-tab')||'assistant';} catch(e){document.body.dataset.paTab='assistant';}
+                    apply();
+                    document.addEventListener('click', e => {
+                        // The body also carries data-pa-tab for CSS; it is not a navigation button.
+                        const button=e.target.closest('.pa-mobile-nav button[data-pa-tab]');
+                        if(button && document.body.dataset.paTab!==button.dataset.paTab){
+                            document.body.dataset.paTab=button.dataset.paTab;
+                            try{sessionStorage.setItem('pa-mobile-tab',button.dataset.paTab);}catch(e){}
+                            apply();window.scrollTo({top:0,behavior:'auto'});
+                        }
+                        if(e.target.closest('[data-pa-browse]')){
+                            document.body.classList.toggle('pa-browse-open');
+                            const list=document.getElementById('pa-training-sample-list');
+                            if(list && document.body.classList.contains('pa-browse-open')){
+                                const active=list.querySelector('[data-active=true]');
+                                if(active) list.scrollTop=Math.max(0,active.offsetTop-list.offsetTop-62);
+                            }
+                        }
+                        if(e.target.closest('.pa-sample-button') && window.innerWidth<992) document.body.classList.remove('pa-browse-open');
+                    });
+                    new MutationObserver(apply).observe(document.querySelector('.pa-page'),{childList:true,subtree:true});
+                }
+                if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
+            })();
+            function togglePaTrainingMic(){
+                const state=window.paRecorderState;
+                if(state.busy || state.starting)return;
+                if(state.mediaRecorder?.state==='recording')stopPaRecording('onboarding');
+                else startPaRecording('onboarding');
+            }
+
             window.paRecorderState = {
                 mediaRecorder: null,
                 stream: null,
                 chunks: [],
-                target: null,
+                target: null, busy: false, starting: false, timer: null, startedAt: 0,
             };
 
             async function startPaRecording(target) {
@@ -735,10 +1020,11 @@
                 }
 
                 try {
-                    if (window.paRecorderState.mediaRecorder && window.paRecorderState.mediaRecorder.state === 'recording') {
+                    if (window.paRecorderState.busy || window.paRecorderState.starting || (window.paRecorderState.mediaRecorder && window.paRecorderState.mediaRecorder.state === 'recording')) {
                         return;
                     }
 
+                    window.paRecorderState.starting = true;
                     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
                     const recorder = new MediaRecorder(stream);
 
@@ -754,29 +1040,67 @@
                     };
 
                     recorder.onstop = () => {
-                        const blob = new Blob(window.paRecorderState.chunks, { type: 'audio/webm' });
-                        const file = new File([blob], `pa-${target}-${Date.now()}.webm`, { type: 'audio/webm' });
-                        const inputId = target === 'onboarding' ? 'onboardingAudioInput' : 'commandAudioInput';
-                        const input = document.getElementById(inputId);
-
-                        if (input) {
-                            const dt = new DataTransfer();
-                            dt.items.add(file);
-                            input.files = dt.files;
-                            input.dispatchEvent(new Event('change', { bubbles: true }));
-                        }
-
-                        if (window.paRecorderState.stream) {
-                            window.paRecorderState.stream.getTracks().forEach(track => track.stop());
-                        }
-
-                        if (statusEl) statusEl.textContent = 'Recording captured. Click Transcribe.';
+                        const state=window.paRecorderState;
+                        clearInterval(state.timer);
+                        stream.getTracks().forEach(track=>track.stop());
+                        const mime=recorder.mimeType || 'audio/webm';
+                        const ext=mime.includes('mp4')?'m4a':mime.includes('ogg')?'ogg':'webm';
+                        const blob=new Blob(state.chunks,{type:mime});
+                        const file=new File([blob],`pa-${target}-${Date.now()}.${ext}`,{type:mime});
+                        const input=document.getElementById(target==='onboarding'?'onboardingAudioInput':'commandAudioInput');
+                        const mic=document.getElementById('pa-mobile-mic');
+                        const label=document.getElementById('pa-mobile-mic-label');
+                        const setStatus=text=>{const el=document.getElementById(target==='onboarding'?'pa-onboarding-recording-status':'pa-command-recording-status');if(el)el.textContent=text;};
+                        const finish=text=>{
+                            state.busy=false;
+                            if(target==='onboarding'){
+                                if(mic)mic.disabled=false;
+                                if(label)label.textContent='Tap to record again';
+                            }
+                            setStatus(text);
+                        };
+                        if(blob.size<100){finish('No audio captured. Please record again.');return;}
+                        if(blob.size>2097152){finish('Recording exceeds 2 MB. Please record a shorter clip.');return;}
+                        if(!input){finish('Audio input unavailable. Refresh and retry.');return;}
+                        const component=input.closest('[wire\\:id]');
+                        const wire=component && window.Livewire?.find(component.getAttribute('wire:id'));
+                        if(!wire){finish('Upload unavailable. Refresh and retry.');return;}
+                        state.busy=true;
+                        const property=target==='onboarding'?'onboardingAudioFile':'audioFile';
+                        const auto=target==='onboarding' && window.innerWidth<992;
+                        if(target==='onboarding' && mic)mic.disabled=true;
+                        setStatus('Uploading recording…');
+                        wire.$upload(property,file,async()=>{
+                            if(auto){
+                                setStatus('Transcribing recording…');
+                                try{await wire.$call('transcribeOnboardingSample');finish('Transcription request finished. Review the result or error below.');}
+                                catch(e){finish('Transcription failed. Please retry.');}
+                            }else finish('Recording uploaded. Click Transcribe.');
+                        },()=>finish('Upload failed. Please record again.'),event=>{
+                            setStatus('Uploading recording… '+(event.detail?.progress??0)+'%');
+                        });
                     };
 
-                    recorder.start();
+                    recorder.start(250);
+                    window.paRecorderState.starting=false;
+                    window.paRecorderState.startedAt=Date.now();
+                    window.paRecorderState.timer=setInterval(()=>{
+                        if(recorder.state!=='recording')return;
+                        const seconds=Math.floor((Date.now()-window.paRecorderState.startedAt)/1000);
+                        if(statusEl)statusEl.textContent='Recording… '+seconds+'s';
+                        if(seconds>=55)stopPaRecording(target);
+                    },500);
+                    if(target==='onboarding'){
+                        const mic=document.getElementById('pa-mobile-mic');
+                        const label=document.getElementById('pa-mobile-mic-label');
+                        if(mic){mic.innerHTML='<i class="fas fa-stop"></i>';mic.setAttribute('aria-label','Stop recording');}
+                        if(label)label.textContent='Tap to stop';
+                    }
                     if (liveEl) liveEl.classList.remove('d-none');
                     if (statusEl) statusEl.textContent = 'Recording... click Stop when done.';
                 } catch (error) {
+                    window.paRecorderState.starting=false;
+                    if(window.paRecorderState.stream)window.paRecorderState.stream.getTracks().forEach(track=>track.stop());
                     if (liveEl) liveEl.classList.add('d-none');
                     if (statusEl) {
                         if (error && error.name === 'NotAllowedError') {
@@ -800,7 +1124,15 @@
                     return;
                 }
 
+                window.paRecorderState.busy=true;
+                clearInterval(window.paRecorderState.timer);
                 recorder.stop();
+                if(target==='onboarding'){
+                    const mic=document.getElementById('pa-mobile-mic');
+                    const label=document.getElementById('pa-mobile-mic-label');
+                    if(mic){mic.disabled=true;mic.innerHTML='<i class="fas fa-microphone"></i>';mic.setAttribute('aria-label','Start recording');}
+                    if(label)label.textContent='Processing recording…';
+                }
                 if (liveEl) liveEl.classList.add('d-none');
                 if (statusEl) statusEl.textContent = 'Processing recording...';
             }

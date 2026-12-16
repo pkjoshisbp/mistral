@@ -17,9 +17,19 @@ use Livewire\WithFileUploads;
 
 class PersonalAssistant extends Component
 {
+    public function boot(): void
+    {
+        abort_if(session()->has('impersonator_id'),403,'Private assistant is unavailable during administrator impersonation.');
+    }
+
     use WithFileUploads;
 
     public $audioFile;
+    public bool $voiceTrainingConsent = false;
+    public bool $cloudTrainingConsent = false;
+    public array $voiceDataset = [];
+    public string $voiceDatasetStatus = '';
+
     public $inputText = '';
     public $transcript = '';
     public $editedTranscript = '';
@@ -50,10 +60,18 @@ class PersonalAssistant extends Component
     public $isProcessing = false;
     public $assistantPlanStatus = 'trial';
     public $trainingMode = 'sentences';
+    public string $trainingCategory = 'general';
     public $selectedTrainingText = '';
     public $verifiedSampleCount = 0;
     public $onboardingCompleted = false;
     public $trainingRuns = [];
+    public array $recognitionAccuracy = [];
+    public bool $editingGuidedTranscript = false;
+    public array $recognitionSummary = [];
+    public array $verifiedTrainingTexts = [];
+    #[\Livewire\Attributes\Locked]
+    public string $guidedAttemptKey = '';
+    public bool $guidedAttemptRecorded = false;
     public $minimumVerifiedSamples = 3;
     public $assistantTrialEndsAt = null;
     public $assistantTrialDaysLeft = 0;
@@ -73,6 +91,8 @@ class PersonalAssistant extends Component
         $this->loadProfile();
         $this->loadSavedItems();
         $this->setDefaultTrainingSample();
+        $this->persistTrainingUiState();
+        $this->loadVoiceDataset();
     }
 
     public function loadProfile(): void
@@ -98,16 +118,30 @@ class PersonalAssistant extends Component
             ]
         );
 
+        $this->voiceTrainingConsent = ($profile->settings['voice_training_consent_v1'] ?? false) === true;
+        $this->cloudTrainingConsent = ($profile->settings['cloud_training_consent_v1'] ?? false) === true;
         $this->preferredLanguage = $profile->preferred_language ?: 'en';
         $this->ttsProvider = $profile->tts_provider ?: 'xtts';
         $this->customVocabularyText = implode("\n", $profile->custom_vocabulary ?? []);
 
         $this->trainingRuns = array_slice($profile->settings['onboarding_runs'] ?? [], -40);
+        $this->recognitionSummary = \App\Services\VoiceRecognitionAccuracy::aggregate($profile->settings['onboarding_runs'] ?? []);
+        $this->verifiedTrainingTexts = array_keys(array_filter($profile->settings['verified_samples'] ?? []));
         $this->verifiedSampleCount = (int) ($profile->settings['verified_sample_count'] ?? 0);
         $this->onboardingCompleted = (bool) ($profile->settings['onboarding_completed'] ?? false);
         $savedMode = (string) ($profile->settings['training_mode'] ?? 'sentences');
         $this->trainingMode = in_array($savedMode, ['sentences', 'phrases', 'paragraphs'], true) ? $savedMode : 'sentences';
         $this->selectedTrainingText = (string) ($profile->settings['selected_training_text'] ?? '');
+        $savedCategory = $profile->settings['training_category'] ?? null;
+        if (in_array($savedCategory, ['general','original'], true)) {
+            $this->trainingCategory = $savedCategory;
+        } else {
+            // Existing readers retain their exact selected sample and library.
+            $this->trainingCategory = in_array($this->selectedTrainingText, $this->originalTrainingSamples(), true)
+                && ($this->verifiedSampleCount > 0 || !empty($profile->settings['onboarding_runs']))
+                ? 'original' : 'general';
+        }
+
         $corrections = [];
         foreach (($profile->correction_map ?? []) as $source => $target) {
             $corrections[] = trim((string) $source) . ' => ' . trim((string) $target);
@@ -117,8 +151,45 @@ class PersonalAssistant extends Component
         $this->initializePlanStatus($profile);
     }
 
+    public function updatedVoiceTrainingConsent(): void
+    {
+        $this->persistVoiceConsent('voice_training_consent_v1', $this->voiceTrainingConsent);
+    }
+
+    public function updatedCloudTrainingConsent(): void
+    {
+        $this->persistVoiceConsent('cloud_training_consent_v1', $this->cloudTrainingConsent);
+    }
+
+    private function persistVoiceConsent(string $key, bool $value): void
+    {
+        $user = Auth::user();
+        abort_unless($user && !session()->has('impersonator_id'), 403);
+        \Illuminate\Support\Facades\DB::transaction(function () use ($user, $key, $value) {
+            $profile = PersonalAssistantProfile::where('user_id', $user->id)
+                ->where('organization_id', $user->primaryOrganization()?->id)
+                ->lockForUpdate()->firstOrFail();
+            $settings = $profile->settings ?? [];
+            $settings[$key] = $value;
+            $settings[$key.'_updated_at'] = now()->toISOString();
+            $profile->settings = $settings;
+            $profile->save();
+        });
+    }
+
+    public function setTrainingCategory(string $category): void
+    {
+        if (!in_array($category, ['general','original'], true) || $category === $this->trainingCategory) return;
+        $this->resetGuidedAttempt();
+        $this->trainingCategory = $category;
+        $this->selectedTrainingText = '';
+        $this->setDefaultTrainingSample();
+        $this->persistTrainingUiState();
+    }
+
     public function setTrainingMode(string $mode): void
     {
+        $this->resetGuidedAttempt();
         $this->trainingMode = in_array($mode, ['sentences', 'phrases', 'paragraphs'], true) ? $mode : 'sentences';
         $this->setDefaultTrainingSample();
         $this->persistTrainingUiState();
@@ -126,6 +197,8 @@ class PersonalAssistant extends Component
 
     public function selectTrainingText(string $text): void
     {
+        if (!in_array(trim($text), $this->currentTrainingSamples, true)) return;
+        $this->resetGuidedAttempt();
         $this->selectedTrainingText = trim($text);
         $this->persistTrainingUiState();
     }
@@ -186,114 +259,211 @@ class PersonalAssistant extends Component
         session()->flash('success', 'Personal assistant profile saved successfully.');
     }
 
+    private function localVoiceTranscribe($file): string
+    {
+        $service = app(\App\Services\PersonalVoiceService::class);
+        $result = $service->request((int) Auth::id(),'transcribe',[
+            'language'=>$service->language($this->preferredLanguage),
+            'audio'=>$service->audio($file),
+        ]);
+        $text = trim((string)($result['transcript']??''));
+        if ($text === '') throw new \RuntimeException('No speech was recognized. Please retry.');
+        return $text;
+    }
+
     public function transcribeVoice(AiAgentService $aiAgentService): void
     {
         $this->resetErrorBag();
-
-        if (!$this->hasAssistantAccess) {
-            $this->addError('audioFile', $this->assistantPlanMessage ?: 'Your personal assistant access is currently inactive.');
-            return;
-        }
-
-        if (!$this->onboardingCompleted) {
-            $this->addError('audioFile', 'Complete onboarding voice training first to unlock assistant console.');
-            return;
-        }
-
-        if (!$this->audioFile) {
-            $this->addError('audioFile', 'Please upload or record an audio clip first.');
-            return;
-        }
-
+        $this->loadProfile();
+        if (!$this->hasAssistantAccess) { $this->addError('audioFile','Assistant access is inactive.'); return; }
         $this->isProcessing = true;
-
         try {
-            $path = $this->audioFile->storeAs('tmp/personal-assistant', Str::uuid() . '.' . $this->audioFile->getClientOriginalExtension(), 'local');
-            $absolutePath = storage_path('app/' . $path);
-
-            $profilePrompt = $this->buildTranscriptionPrompt();
-            $result = $aiAgentService->transcribeAudio($absolutePath, [
-                'language' => $this->preferredLanguage,
-                'provider' => 'auto',
-                'prompt' => $profilePrompt,
-            ]);
-
-            if (!$result || empty($result['text'])) {
-                $this->addError('audioFile', 'Unable to transcribe audio right now. Please retry.');
-                return;
-            }
-
-            $this->transcript = trim((string) $result['text']);
+            $this->transcript = $this->localVoiceTranscribe($this->audioFile);
             $this->editedTranscript = $this->applyCorrections($this->transcript);
-        } finally {
-            if (!empty($path)) {
-                Storage::disk('local')->delete($path);
-            }
-            $this->isProcessing = false;
-        }
+        } catch (\Throwable $e) {
+            $this->transcript = $this->editedTranscript = '';
+            $this->addError('audioFile',$e instanceof \RuntimeException ? $e->getMessage() : 'Voice transcription failed.');
+        } finally { $this->isProcessing = false; }
+    }
+
+    private function resetGuidedAttempt(): void
+    {
+        $this->recognitionAccuracy = [];
+        $this->editingGuidedTranscript = false;
+        $this->onboardingTranscript = $this->onboardingEditedTranscript = '';
+        $this->guidedAttemptKey = '';
+        $this->guidedAttemptRecorded = false;
+        $this->onboardingAudioFile = null;
+        $this->onboardingStatus = '';
+    }
+
+    public function updatedOnboardingAudioFile(): void
+    {
+        $this->recognitionAccuracy = [];
+        $this->editingGuidedTranscript = false;
+        $this->onboardingTranscript = $this->onboardingEditedTranscript = '';
+        $this->guidedAttemptKey = '';
+        $this->guidedAttemptRecorded = false;
+        $this->onboardingStatus = '';
     }
 
     public function transcribeOnboardingSample(AiAgentService $aiAgentService): void
     {
+        $this->recognitionAccuracy = [];
+        $this->editingGuidedTranscript = false;
+        $this->guidedAttemptKey = '';
+        $this->guidedAttemptRecorded = false;
         $this->resetErrorBag();
-        $this->onboardingStatus = '';
-
-        if (!$this->hasAssistantAccess) {
-            $this->addError('onboardingAudioFile', $this->assistantPlanMessage ?: 'Your personal assistant access is currently inactive.');
-            return;
+        $this->loadProfile();
+        if (!$this->hasAssistantAccess) { $this->addError('onboardingAudioFile','Assistant access is inactive.'); return; }
+        if (!in_array($this->selectedTrainingText, $this->currentTrainingSamples, true)) {
+            $this->addError('onboardingAudioFile','Select a reading sample first.'); return;
         }
-
-        if (!$this->onboardingAudioFile) {
-            $this->addError('onboardingAudioFile', 'Record your voice for the selected text sample first.');
-            return;
-        }
-
-        if (trim($this->selectedTrainingText) === '') {
-            $this->addError('onboardingAudioFile', 'Please select a training sample first.');
-            return;
-        }
-
         $this->isProcessing = true;
-
         try {
-            $path = $this->onboardingAudioFile->storeAs(
-                'tmp/personal-assistant',
-                Str::uuid() . '.' . $this->onboardingAudioFile->getClientOriginalExtension(),
-                'local'
-            );
-            $absolutePath = storage_path('app/' . $path);
-
-            $prompt = $this->buildOnboardingPrompt($this->selectedTrainingText);
-            $result = $aiAgentService->transcribeAudio($absolutePath, [
-                'language' => $this->preferredLanguage,
-                'provider' => 'auto',
-                'prompt' => $prompt,
-            ]);
-
-            if (!$result || empty($result['text'])) {
-                $this->addError('onboardingAudioFile', 'Unable to transcribe this training sample right now. Please retry.');
-                return;
+            $this->onboardingTranscript = $this->localVoiceTranscribe($this->onboardingAudioFile);
+            $this->guidedAttemptKey = hash('sha256', $this->selectedTrainingText . '|' . hash_file('sha256', $this->onboardingAudioFile->getRealPath()));
+            // The reading text is a proposed ground truth, not a verified transcript.
+            $this->onboardingEditedTranscript = $this->selectedTrainingText;
+            $this->recognitionAccuracy = \App\Services\VoiceRecognitionAccuracy::compare($this->selectedTrainingText, $this->onboardingTranscript, true);
+            if (($this->recognitionAccuracy['errors'] ?? -1) === 0 && $this->saveOnboardingCorrection()) {
+                $this->onboardingStatus = 'Verified automatically. No correction needed. Continue when ready.';
+            } else {
+                $this->onboardingStatus = 'Confirm you read the displayed text exactly, or edit it to match what you actually said.';
             }
+        } catch (\Throwable $e) {
+            $this->onboardingTranscript = $this->onboardingEditedTranscript = '';
+            $this->guidedAttemptKey = '';
+            $this->addError('onboardingAudioFile',$e instanceof \RuntimeException ? $e->getMessage() : 'Voice transcription failed.');
+        } finally { $this->isProcessing = false; }
+    }
 
-            $this->onboardingTranscript = trim((string) $result['text']);
-            $this->onboardingEditedTranscript = $this->applyCorrections($this->onboardingTranscript);
+    public function editGuidedTranscript(): void
+    {
+        if (!$this->guidedAttemptKey || !$this->onboardingTranscript) return;
+        $this->editingGuidedTranscript = true;
+    }
 
-            $normalizedExpected = $this->normalizeComparisonText((string) $this->selectedTrainingText);
-            $normalizedRaw = $this->normalizeComparisonText((string) $this->onboardingTranscript);
-            if ($normalizedExpected !== '' && $normalizedExpected === $normalizedRaw) {
-                $this->saveOnboardingCorrection();
-                $this->onboardingStatus = 'Exact match detected. Sample auto-saved and verified.';
+    public function retryGuidedSample(): void
+    {
+        $this->resetGuidedAttempt();
+        $this->resetErrorBag();
+    }
+
+    public function finishGuidedSample(): void
+    {
+        $this->resetErrorBag();
+        $this->loadProfile();
+        if (!$this->hasAssistantAccess || !$this->guidedAttemptKey || !$this->onboardingAudioFile) {
+            $this->addError('onboardingAudioFile','Transcribe a sample first.'); return;
+        }
+        if (!$this->saveOnboardingCorrection()) return;
+        $retained = false;
+        if ($this->voiceTrainingConsent) {
+            if (!$this->saveVoiceDatasetSample('guided')) return;
+            $retained = true;
+        }
+        $this->advanceGuidedSample();
+        $this->onboardingStatus = $retained
+            ? 'Sample recorded and audio saved for training.'
+            : 'Reading result recorded. Audio not retained.';
+    }
+
+    public function skipGuidedSample(): void
+    {
+        $this->advanceGuidedSample();
+        $this->onboardingStatus = 'Moved to another reading sample.';
+    }
+
+    private function advanceGuidedSample(): void
+    {
+        $samples = $this->currentTrainingSamples;
+        $index = array_search($this->selectedTrainingText, $samples, true);
+        $next = null;
+        for ($offset=1; $offset<=count($samples); $offset++) {
+            $candidate = $samples[(($index === false ? -1 : $index) + $offset) % count($samples)];
+            if ($candidate !== $this->selectedTrainingText && !in_array($candidate, $this->verifiedTrainingTexts, true)) {
+                $next = $candidate; break;
             }
-        } finally {
-            if (!empty($path)) {
-                Storage::disk('local')->delete($path);
+        }
+        $this->resetGuidedAttempt();
+        if ($next !== null) $this->selectedTrainingText = $next;
+        else {
+            foreach (['sentences','phrases','paragraphs'] as $mode) {
+                $this->trainingMode = $mode;
+                foreach ($this->currentTrainingSamples as $sample) {
+                    if (!in_array($sample, $this->verifiedTrainingTexts, true) && $sample !== $this->selectedTrainingText) {
+                        $this->selectedTrainingText = $sample;
+                        $this->persistTrainingUiState();
+                        return;
+                    }
+                }
             }
-            $this->isProcessing = false;
+            $this->setDefaultTrainingSample();
+        }
+        $this->persistTrainingUiState();
+    }
+
+    public function loadVoiceDataset(): void
+    {
+        try {
+            $this->voiceDataset = app(\App\Services\PersonalVoiceService::class)->request((int)Auth::id(),'list');
+        } catch (\Throwable $e) {
+            $this->voiceDataset = [];
         }
     }
 
-    public function saveOnboardingCorrection(): void
+    public function saveVoiceDatasetSample(string $mode): bool
     {
+        $this->voiceDatasetStatus = '';
+        $this->loadProfile();
+        if (!$this->hasAssistantAccess || !$this->voiceTrainingConsent) {
+            $this->voiceDatasetStatus = 'Active assistant access and explicit training consent are required.';
+            return false;
+        }
+        if (!in_array($mode,['guided','dictation'],true)) return false;
+        $guided = $mode === 'guided';
+        $file = $guided ? $this->onboardingAudioFile : $this->audioFile;
+        $raw = $guided ? $this->onboardingTranscript : $this->transcript;
+        $corrected = $guided ? $this->onboardingEditedTranscript : $this->editedTranscript;
+        if (trim($raw)==='' || trim($corrected)==='') {
+            $this->voiceDatasetStatus = 'Transcribe and review this recording first.';
+            return false;
+        }
+        try {
+            $service = app(\App\Services\PersonalVoiceService::class);
+            $service->request((int)Auth::id(),'save',[
+                'language'=>$service->language($this->preferredLanguage),
+                'audio'=>$service->audio($file),
+                'session_id'=>(string)Str::uuid(),
+                'mode'=>$mode,'original_transcript'=>$raw,
+                'corrected_transcript'=>$corrected,'consent'=>true,
+                'cloud_training_consent'=>$this->cloudTrainingConsent,
+            ]);
+            $this->voiceDatasetStatus = 'Recording and approved transcript saved for future personalized training.';
+            $this->loadVoiceDataset();
+            return true;
+        } catch (\Throwable $e) {
+            $this->voiceDatasetStatus = $e instanceof \RuntimeException ? $e->getMessage() : 'Could not save training recording.';
+            return false;
+        }
+    }
+
+    public function deleteVoiceDatasetSample(string $id): void
+    {
+        if (!preg_match('/^[a-f0-9]{32}$/D',$id)) return;
+        try {
+            app(\App\Services\PersonalVoiceService::class)->request((int)Auth::id(),'delete',['id'=>$id]);
+            $this->voiceDatasetStatus = 'Training recording removed.';
+            $this->loadVoiceDataset();
+        } catch (\Throwable $e) {
+            $this->voiceDatasetStatus = 'Could not remove recording.';
+        }
+    }
+
+    public function saveOnboardingCorrection(): bool
+    {
+        if (!$this->guidedAttemptKey || !$this->onboardingAudioFile) return false;
         $this->onboardingStatus = '';
 
         $sourceText = trim((string) $this->selectedTrainingText);
@@ -302,7 +472,7 @@ class PersonalAssistant extends Component
 
         if ($sourceText === '' || $raw === '' || $corrected === '') {
             $this->addError('onboardingAudioFile', 'Select sample, transcribe, then edit/correct before saving.');
-            return;
+            return false;
         }
 
         $user = Auth::user();
@@ -313,16 +483,26 @@ class PersonalAssistant extends Component
 
         if (!$profile) {
             $this->addError('onboardingAudioFile', 'Profile not found. Please reload the page.');
-            return;
+            return false;
         }
 
         $settings = $profile->settings ?? [];
         $runs = $settings['onboarding_runs'] ?? [];
+        foreach ($runs as $run) {
+            if (($run['attempt_key'] ?? '') === $this->guidedAttemptKey) {
+                $this->guidedAttemptRecorded = true;
+                return true;
+            }
+        }
         $normalizedExpected = $this->normalizeComparisonText($sourceText);
         $normalizedCorrected = $this->normalizeComparisonText($corrected);
-        $isMatch = $normalizedExpected !== '' && $normalizedExpected === $normalizedCorrected;
+        $correctedScore = \App\Services\VoiceRecognitionAccuracy::compare($sourceText, $corrected);
+        $isMatch = !empty($correctedScore) && $correctedScore['errors'] === 0;
 
+        $rawScore = \App\Services\VoiceRecognitionAccuracy::compare($sourceText, $raw);
         $runs[] = [
+            'attempt_key' => $this->guidedAttemptKey,
+            'recognition_accuracy' => $rawScore,
             'mode' => $this->trainingMode,
             'sample_text' => $sourceText,
             'transcript' => $raw,
@@ -338,7 +518,7 @@ class PersonalAssistant extends Component
         }
 
         $corrections = $profile->correction_map ?? [];
-        if ($raw !== $corrected) {
+        if ($raw !== $corrected && (\App\Services\VoiceRecognitionAccuracy::compare($corrected, $raw)['errors'] ?? 1) > 0) {
             $corrections[$raw] = $corrected;
             $profile->correction_map = $corrections;
             $this->correctionMapText = collect($corrections)
@@ -354,34 +534,36 @@ class PersonalAssistant extends Component
         $settings['verified_sample_count'] = $verifiedCount;
         $settings['onboarding_completed'] = $onboardingCompleted;
         $settings['training_mode'] = $this->trainingMode;
+        $settings['training_category'] = $this->trainingCategory;
         $settings['selected_training_text'] = $this->selectedTrainingText;
 
         $profile->settings = $settings;
         $profile->save();
 
         $this->trainingRuns = array_slice($runs, -40);
+        $this->recognitionSummary = \App\Services\VoiceRecognitionAccuracy::aggregate($runs);
+        $this->verifiedTrainingTexts = array_keys(array_filter($verified));
+        $this->guidedAttemptRecorded = true;
         $this->verifiedSampleCount = $verifiedCount;
         $this->onboardingCompleted = $onboardingCompleted;
 
         $this->onboardingStatus = $isMatch
             ? 'Training saved. This sample is now verified.'
-            : 'Training saved. Adjust and retry this sample until it matches exactly.';
+            : 'Reading attempt saved; it differs from the selected text.';
+        return true;
     }
 
     public function processCommand(AiAgentService $aiAgentService): void
     {
         $this->resetErrorBag();
         $this->actionStatus = '';
+        $this->loadProfile();
 
         if (!$this->hasAssistantAccess) {
             $this->addError('inputText', $this->assistantPlanMessage ?: 'Your personal assistant access is currently inactive.');
             return;
         }
 
-        if (!$this->onboardingCompleted) {
-            $this->addError('inputText', 'Complete onboarding voice training first to unlock assistant commands.');
-            return;
-        }
 
         $text = trim($this->editedTranscript !== '' ? $this->editedTranscript : $this->inputText);
         if ($text === '') {
@@ -401,12 +583,17 @@ class PersonalAssistant extends Component
                 return ($item['role'] ?? 'user') . ': ' . ($item['text'] ?? '');
             })->values()->all();
 
-            $parsed = $aiAgentService->parseAssistantCommand($text, [
-                'language' => $this->preferredLanguage,
-                'context' => $context,
-            ]);
-
-            $result = is_array($parsed['result'] ?? null) ? $parsed['result'] : [];
+            if (preg_match('/^(?:save (?:a )?note|add (?:a )?note|take (?:a )?note|note|remember)(?:\s*:\s*|\s+)(.+)$/isu', $text, $match)) {
+                $result = ['intent'=>'notes','entities'=>['content'=>trim($match[1])]];
+            } elseif (preg_match('/^(?:remind me|add (?:a )?reminder|create (?:a )?task|add (?:a )?task|send (?:an )?email|daily brief)\b/i', $text)) {
+                $parsed = $aiAgentService->parseAssistantCommand($text, [
+                    'language' => $this->preferredLanguage, 'context' => $context,
+                ]);
+                $result = is_array($parsed['result'] ?? null) ? $parsed['result'] : [];
+            } else {
+                $query = preg_replace('/^(?:find|search(?: for)?|show|read)(?: my)?(?: notes)?(?: about| on| for| tagged)?\s+/i', '', $text);
+                $result = ['intent'=>'quick_search','entities'=>['query'=>trim($query)]];
+            }
             $execution = $this->executeParsedCommand($result, $text);
 
             $reply = trim((string) ($execution['reply'] ?? ($result['reply'] ?? 'I understood your request.')));
@@ -420,24 +607,10 @@ class PersonalAssistant extends Component
             $this->history[] = ['role' => 'assistant', 'text' => $reply, 'at' => now()->toDateTimeString(), 'intent' => $result['intent'] ?? 'unknown'];
             $this->history = array_slice($this->history, -20);
 
-            $speech = null;
-            try {
-                $speech = $aiAgentService->synthesizeSpeech($reply, [
-                    'provider' => $this->ttsProvider,
-                    'language' => $this->preferredLanguage,
-                ]);
-            } catch (\Throwable $e) {
-                $speech = null;
-            }
+            $this->audioReplyBase64 = '';
+            $this->audioReplyMimeType = 'audio/wav';
 
-            if ($speech && !empty($speech['audio_base64'])) {
-                $this->audioReplyBase64 = $speech['audio_base64'];
-                $this->audioReplyMimeType = $speech['mime_type'] ?? 'audio/wav';
-            } else {
-                $this->audioReplyBase64 = '';
-                $this->audioReplyMimeType = 'audio/wav';
-            }
-
+            $this->inputText = $this->transcript = $this->editedTranscript = '';
             $this->persistLastUsed();
             $this->persistRecentHistory();
             $this->loadSavedItems();
@@ -682,8 +855,7 @@ class PersonalAssistant extends Component
             ];
         } catch (\Throwable $e) {
             Log::warning('Personal assistant email send failed', [
-                'recipient' => $recipient,
-                'error' => $e->getMessage(),
+                'error_type' => get_class($e),
             ]);
 
             $failed = PersonalAssistantItem::create([
@@ -794,61 +966,7 @@ class PersonalAssistant extends Component
 
     private function buildQuickSearchReply(int $userId, ?int $organizationId, string $query): string
     {
-        if ($query === '') {
-            return 'Tell me what to search in your notes, reminders, or tasks.';
-        }
-
-        $candidates = PersonalAssistantItem::query()
-            ->where('user_id', $userId)
-            ->where('organization_id', $organizationId)
-            ->latest()
-            ->limit(150)
-            ->get();
-
-        $needle = mb_strtolower(trim($query));
-        $results = $candidates->filter(function ($item) use ($needle) {
-            $title = mb_strtolower((string) ($item->title ?? ''));
-            $content = mb_strtolower((string) ($item->content ?? ''));
-            $keywords = collect((array) data_get($item->meta, 'keywords', []))
-                ->map(fn ($word) => mb_strtolower(trim((string) $word)))
-                ->filter()
-                ->all();
-
-            if (str_contains($title, $needle) || str_contains($content, $needle)) {
-                return true;
-            }
-
-            foreach ($keywords as $keyword) {
-                if ($keyword !== '' && (str_contains($keyword, $needle) || str_contains($needle, $keyword))) {
-                    return true;
-                }
-            }
-
-            return false;
-        })->take(5)->values();
-
-        if ($results->isEmpty()) {
-            $vectorMatches = $this->searchPersonalMemoryVector($userId, $query, 5);
-            if (empty($vectorMatches)) {
-                return 'I could not find anything matching "' . $query . '" in your saved items.';
-            }
-
-            $vectorLines = collect($vectorMatches)->map(function ($result) {
-                $payload = is_array($result['payload'] ?? null) ? $result['payload'] : [];
-                $label = strtoupper((string) ($payload['type'] ?? 'ITEM'));
-                $title = (string) ($payload['title'] ?? 'Untitled');
-                return '- [' . $label . '] ' . $title;
-            })->implode("\n");
-
-            return "I found these semantic matches for \"{$query}\":\n" . $vectorLines;
-        }
-
-        $lines = $results->map(function ($item) {
-            $label = strtoupper($item->type);
-            return '- [' . $label . '] ' . ($item->title ?: Str::limit((string) $item->content, 60));
-        })->implode("\n");
-
-        return "I found these matches for \"{$query}\":\n" . $lines;
+        return app(\App\Services\PersonalMemorySearch::class)->reply($query, $userId, $organizationId);
     }
 
     private function extractSearchQuery(string $text): string
@@ -1016,56 +1134,30 @@ class PersonalAssistant extends Component
         $this->loadSavedItems();
     }
 
-    private function sentenceSamples(): array
-    {
-        return [
-            'Please schedule a reminder for tomorrow at ten in the morning.',
-            'Send an update email to our client about the pending proposal.',
-            'Add a task to review invoices before Friday evening.',
-            'Create a note that our monthly plan starts at twelve dollars.',
-            'Find my recent notes about the diagnostics clinic project.',
-        ];
-    }
 
-    private function phraseSamples(): array
-    {
-        return [
-            'follow up',
-            'calendar invite',
-            'client proposal',
-            'payment reminder',
-            'monthly subscription',
-            'diagnostic package',
-            'voice assistant',
-            'appointment booking',
-        ];
-    }
 
-    private function paragraphSamples(): array
-    {
-        return [
-            'Good morning team. Today we need to finalize the diagnostics package pricing, update the FAQ responses, and send confirmation emails to all pending clients before five PM.',
-            'Please schedule a reminder for tomorrow at ten AM to review monthly subscriptions, verify payment follow-ups, and prepare the weekly report for management.',
-            'Our personal assistant should capture voice commands clearly, transcribe them accurately, and help users create notes, reminders, and tasks without friction.',
-            'When a customer asks about available plans, we should explain the free trial first, then present the monthly subscription with clear pricing and next steps.',
-            'For support quality, we must validate each onboarding sample, apply user corrections, and continuously improve recognition for accent, phrasing, and speaking style.',
-        ];
-    }
+
+
+
 
     public function getCurrentTrainingSamplesProperty(): array
     {
-        return match ($this->trainingMode) {
-            'phrases' => $this->phraseSamples(),
-            'paragraphs' => $this->paragraphSamples(),
-            default => $this->sentenceSamples(),
-        };
+        if ($this->trainingCategory === 'general') {
+            return \App\Services\GeneralVoiceSamples::forMode($this->trainingMode);
+        }
+        return $this->originalTrainingSamples();
+    }
+
+    private function originalTrainingSamples(): array
+    {
+        return \App\Services\VoiceSampleLibrary::samples('original',$this->trainingMode);
     }
 
     private function setDefaultTrainingSample(): void
     {
         $samples = $this->currentTrainingSamples;
         if (trim((string) $this->selectedTrainingText) === '' || !in_array($this->selectedTrainingText, $samples, true)) {
-            $this->selectedTrainingText = $samples[0] ?? '';
+            $this->selectedTrainingText = collect($samples)->first(fn($sample) => !in_array($sample, $this->verifiedTrainingTexts, true)) ?? ($samples[0] ?? '');
         }
     }
 
@@ -1084,6 +1176,7 @@ class PersonalAssistant extends Component
 
         $settings = $profile->settings ?? [];
         $settings['training_mode'] = $this->trainingMode;
+        $settings['training_category'] = $this->trainingCategory;
         $settings['selected_training_text'] = $this->selectedTrainingText;
         $profile->settings = $settings;
         $profile->save();
@@ -1330,118 +1423,14 @@ class PersonalAssistant extends Component
             ->all();
     }
 
-    private function buildUserMemoryCollectionName(int $userId): string
-    {
-        return 'pa_user_' . $userId;
-    }
-
-    private function ensureUserMemoryCollection(AiAgentService $aiAgentService, int $userId): string
-    {
-        $collectionName = $this->buildUserMemoryCollectionName($userId);
-
-        try {
-            if (!$aiAgentService->collectionExists($collectionName)) {
-                $aiAgentService->createCollection($collectionName, 1024);
-            }
-        } catch (\Throwable $e) {
-            Log::warning('Failed to ensure user memory collection', [
-                'collection' => $collectionName,
-                'error' => $e->getMessage(),
-            ]);
-        }
-
-        return $collectionName;
-    }
-
     private function syncPersonalItemToVector(PersonalAssistantItem $item): void
     {
-        try {
-            $aiAgentService = app(AiAgentService::class);
-            $collectionName = $this->ensureUserMemoryCollection($aiAgentService, (int) $item->user_id);
-
-            $keywords = collect((array) data_get($item->meta, 'keywords', []))
-                ->map(fn ($word) => trim((string) $word))
-                ->filter(fn ($word) => $word !== '')
-                ->values()
-                ->all();
-
-            $contentForEmbedding = implode("\n", array_filter([
-                'Type: ' . (string) $item->type,
-                'Title: ' . (string) ($item->title ?? ''),
-                'Content: ' . (string) ($item->content ?? ''),
-                !empty($keywords) ? ('Keywords: ' . implode(', ', $keywords)) : '',
-                $item->due_at ? ('Due At: ' . $item->due_at->toDateTimeString()) : '',
-                'Status: ' . (string) ($item->status ?? 'pending'),
-            ]));
-
-            $embedding = $aiAgentService->embed($contentForEmbedding);
-            if (!$embedding || !is_array($embedding)) {
-                return;
-            }
-
-            $payload = [
-                'item_id' => 'pa_item_' . $item->id,
-                'user_id' => (int) $item->user_id,
-                'organization_id' => $item->organization_id,
-                'type' => (string) $item->type,
-                'title' => (string) ($item->title ?? ''),
-                'content' => (string) ($item->content ?? ''),
-                'status' => (string) ($item->status ?? 'pending'),
-                'due_at' => $item->due_at?->toDateTimeString(),
-                'keywords' => $keywords,
-                'source' => 'personal_assistant',
-                'updated_at' => $item->updated_at?->toDateTimeString(),
-            ];
-
-            $aiAgentService->addToQdrant($collectionName, $embedding, $payload, 9000000 + (int) $item->id);
-        } catch (\Throwable $e) {
-            Log::warning('Personal memory sync to Qdrant failed', [
-                'item_id' => $item->id,
-                'user_id' => $item->user_id,
-                'error' => $e->getMessage(),
-            ]);
-        }
+        app(\App\Services\PrivatePersonalVector::class)->sync($item);
     }
 
     private function deletePersonalItemFromVector(int $itemId): void
     {
-        try {
-            $user = Auth::user();
-            if (!$user) {
-                return;
-            }
-
-            $aiAgentService = app(AiAgentService::class);
-            $collectionName = $this->buildUserMemoryCollectionName((int) $user->id);
-            $aiAgentService->deleteDataFromQdrant($collectionName, ['pa_item_' . $itemId]);
-        } catch (\Throwable $e) {
-            Log::warning('Personal memory delete from Qdrant failed', [
-                'item_id' => $itemId,
-                'error' => $e->getMessage(),
-            ]);
-        }
-    }
-
-    private function searchPersonalMemoryVector(int $userId, string $query, int $limit = 5): array
-    {
-        try {
-            $aiAgentService = app(AiAgentService::class);
-            $collectionName = $this->buildUserMemoryCollectionName($userId);
-
-            if (!$aiAgentService->collectionExists($collectionName)) {
-                return [];
-            }
-
-            $results = $aiAgentService->enhancedSearch($collectionName, $query, $limit);
-            return is_array($results['results'] ?? null) ? $results['results'] : [];
-        } catch (\Throwable $e) {
-            Log::warning('Personal memory vector search failed', [
-                'user_id' => $userId,
-                'query' => $query,
-                'error' => $e->getMessage(),
-            ]);
-            return [];
-        }
+        if (Auth::id()) app(\App\Services\PrivatePersonalVector::class)->delete((int)Auth::id(),$itemId);
     }
 
     public function render()

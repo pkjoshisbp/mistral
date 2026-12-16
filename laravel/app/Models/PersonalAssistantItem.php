@@ -20,9 +20,13 @@ class PersonalAssistantItem extends Model
         'meta',
     ];
 
+    protected $hidden = ['title','content','meta'];
+
     protected $casts = [
         'due_at' => 'datetime',
-        'meta' => 'array',
+        'title' => \App\Casts\PersonalEncrypted::class,
+        'content' => \App\Casts\PersonalEncrypted::class,
+        'meta' => \App\Casts\PersonalEncrypted::class.':array',
     ];
 
     public function user()

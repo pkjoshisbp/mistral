@@ -199,9 +199,9 @@
             </a>
           </li>
           <li class="nav-item">
-            <a href="{{ route('admin.adaptive-voice') }}" class="nav-link {{ request()->routeIs('admin.adaptive-voice*') ? 'active' : '' }}">
+            <a href="{{ route('admin.adaptive-datasets') }}" class="nav-link {{ request()->routeIs('admin.adaptive-voice*','admin.adaptive-datasets*') ? 'active' : '' }}">
               <i class="nav-icon fas fa-microphone"></i>
-              <p>Adaptive Voice Training</p>
+              <p>Adaptive AI Management</p>
             </a>
           </li>
           <li class="nav-item">

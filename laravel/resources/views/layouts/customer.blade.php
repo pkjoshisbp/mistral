@@ -14,6 +14,19 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/admin-lte@3.2/dist/css/adminlte.min.css">
   <!-- Global responsive overrides -->
   <style>
+    /* Keep document scrolling vertical; wide tables retain their own scroll area. */
+    html, body { overflow-x: hidden; }
+    @supports (overflow: clip) {
+      html, body { overflow-x: clip; }
+    }
+    .content-wrapper { min-width: 0; }
+    .content-wrapper .table-responsive { max-width: 100%; }
+    @media (max-width: 991.98px) {
+      html, body { overscroll-behavior-x: none; }
+      .content-wrapper { overflow-wrap: anywhere; }
+      .content-wrapper .card, .content-wrapper .card-body { min-width: 0; }
+      .content-wrapper .form-control { min-width: 0; max-width: 100%; }
+    }
     @media (max-width: 576px) {
       .btn-group { flex-wrap: wrap; gap: 0.25rem; }
       .btn-group > .btn { border-radius: 0.25rem !important; }

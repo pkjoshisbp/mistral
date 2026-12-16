@@ -26,7 +26,7 @@
 
             <div class="card">
                 <div class="card-header d-flex justify-content-between align-items-center">
-                    <strong>Private QA Memory (separate from website support FAQs)</strong>
+                    <strong>Private Notes, Labels & Q&A (separate from website support FAQs)</strong>
                     <button class="btn btn-primary" wire:click="toggleForm">
                         <i class="fas fa-plus"></i> {{ $showForm ? 'Close Form' : 'Add Memory' }}
                     </button>
@@ -53,18 +53,26 @@
                         <div class="border rounded p-3 mb-4 bg-light">
                             <form wire:submit.prevent="{{ $editingId ? 'update' : 'create' }}">
                                 <div class="row">
+                                    <div class="col-md-12 mb-3">
+                                        <label>Memory type</label>
+                                        <select wire:model="memoryType" class="form-control">
+                                            <option value="memory_qa">Question &amp; Answer</option>
+                                            <option value="memory_label">Label &amp; Value</option>
+                                            <option value="note">General note</option>
+                                        </select>
+                                    </div>
                                     <div class="col-md-6 mb-3">
-                                        <label>Question / Memory Title *</label>
+                                        <label>Question / Label / Title *</label>
                                         <input type="text" wire:model="question" class="form-control" placeholder="e.g., What package includes home sample collection?">
                                         @error('question') <small class="text-danger">{{ $message }}</small> @enderror
                                     </div>
                                     <div class="col-md-6 mb-3">
-                                        <label>Keywords (comma separated)</label>
+                                        <label>Tags / keywords (comma separated)</label>
                                         <input type="text" wire:model="keywords" class="form-control" placeholder="home collection, premium package, timing">
                                         @error('keywords') <small class="text-danger">{{ $message }}</small> @enderror
                                     </div>
                                     <div class="col-md-12 mb-3">
-                                        <label>Answer / Content *</label>
+                                        <label>Answer / Value / Content *</label>
                                         <textarea wire:model="answer" rows="5" class="form-control" placeholder="Store the exact answer or contextual memory details."></textarea>
                                         @error('answer') <small class="text-danger">{{ $message }}</small> @enderror
                                     </div>
@@ -89,7 +97,7 @@
                         <table class="table table-striped">
                             <thead>
                                 <tr>
-                                    <th>Question</th>
+                                    <th>Title / Type</th>
                                     <th>Keywords</th>
                                     <th>Status</th>
                                     <th>Updated</th>
@@ -100,7 +108,7 @@
                                 @forelse($this->memories as $memory)
                                     <tr>
                                         <td>
-                                            <strong>{{ $memory->title }}</strong>
+                                            <strong>{{ $memory->title }}</strong> <small class="text-muted">{{ ["memory_qa"=>"Q&A","memory_label"=>"Label","note"=>"Note"][$memory->type] ?? $memory->type }}</small>
                                             <div class="small text-muted mt-1">{{ \Illuminate\Support\Str::limit((string)$memory->content, 140) }}</div>
                                         </td>
                                         <td>
@@ -112,7 +120,7 @@
                                             @endif
                                         </td>
                                         <td>
-                                            @if($memory->status === 'active')
+                                            @if($memory->status !== 'inactive')
                                                 <span class="badge badge-success">Active</span>
                                             @else
                                                 <span class="badge badge-secondary">Inactive</span>

@@ -10,16 +10,23 @@ use Livewire\Component;
 
 class AssistantMemoryManager extends Component
 {
+    public function boot(): void
+    {
+        abort_if(session()->has('impersonator_id'),403,'Private assistant is unavailable during administrator impersonation.');
+    }
+
     public string $search = '';
     public bool $showForm = false;
     public ?int $editingId = null;
 
+    public string $memoryType = 'memory_qa';
     public string $question = '';
     public string $answer = '';
     public string $keywords = '';
     public bool $isActive = true;
 
     protected array $rules = [
+        'memoryType' => 'required|in:memory_qa,memory_label,note',
         'question' => 'required|string|min:3|max:255',
         'answer' => 'required|string|min:3|max:10000',
         'keywords' => 'nullable|string|max:1000',
@@ -34,7 +41,7 @@ class AssistantMemoryManager extends Component
         $query = PersonalAssistantItem::query()
             ->where('user_id', $user->id)
             ->where('organization_id', $organization?->id)
-            ->where('type', 'memory_qa')
+            ->whereIn('type', ['memory_qa', 'memory_label', 'note'])
             ->latest();
 
         $items = $query->get();
@@ -78,6 +85,7 @@ class AssistantMemoryManager extends Component
     public function resetForm(): void
     {
         $this->editingId = null;
+        $this->memoryType = 'memory_qa';
         $this->question = '';
         $this->answer = '';
         $this->keywords = '';
@@ -94,13 +102,13 @@ class AssistantMemoryManager extends Component
         $item = PersonalAssistantItem::create([
             'user_id' => $user->id,
             'organization_id' => $organization?->id,
-            'type' => 'memory_qa',
+            'type' => $this->memoryType,
             'title' => trim($this->question),
             'content' => trim($this->answer),
             'status' => $this->isActive ? 'active' : 'inactive',
             'meta' => [
                 'memory' => true,
-                'memory_type' => 'qa',
+                'memory_type' => $this->memoryType,
                 'keywords' => $this->parseKeywords($this->keywords),
                 'is_active' => $this->isActive,
                 'created_via' => 'memory_manager',
@@ -123,7 +131,7 @@ class AssistantMemoryManager extends Component
             ->where('id', $itemId)
             ->where('user_id', $user->id)
             ->where('organization_id', $organization?->id)
-            ->where('type', 'memory_qa')
+            ->whereIn('type', ['memory_qa', 'memory_label', 'note'])
             ->first();
 
         if (!$item) {
@@ -132,12 +140,13 @@ class AssistantMemoryManager extends Component
         }
 
         $this->editingId = $item->id;
+        $this->memoryType = $item->type;
         $this->question = (string) ($item->title ?? '');
         $this->answer = (string) ($item->content ?? '');
         $this->keywords = collect((array) data_get($item->meta, 'keywords', []))
             ->filter(fn ($tag) => trim((string) $tag) !== '')
             ->implode(', ');
-        $this->isActive = (string) ($item->status ?? 'active') === 'active';
+        $this->isActive = (string) ($item->status ?? 'active') !== 'inactive';
         $this->showForm = true;
     }
 
@@ -156,7 +165,7 @@ class AssistantMemoryManager extends Component
             ->where('id', $this->editingId)
             ->where('user_id', $user->id)
             ->where('organization_id', $organization?->id)
-            ->where('type', 'memory_qa')
+            ->whereIn('type', ['memory_qa', 'memory_label', 'note'])
             ->first();
 
         if (!$item) {
@@ -167,12 +176,13 @@ class AssistantMemoryManager extends Component
 
         $meta = is_array($item->meta) ? $item->meta : [];
         $meta['memory'] = true;
-        $meta['memory_type'] = 'qa';
+        $meta['memory_type'] = $this->memoryType;
         $meta['keywords'] = $this->parseKeywords($this->keywords);
         $meta['is_active'] = $this->isActive;
         $meta['updated_via'] = 'memory_manager';
 
         $item->update([
+            'type' => $this->memoryType,
             'title' => trim($this->question),
             'content' => trim($this->answer),
             'status' => $this->isActive ? 'active' : 'inactive',
@@ -195,7 +205,7 @@ class AssistantMemoryManager extends Component
             ->where('id', $itemId)
             ->where('user_id', $user->id)
             ->where('organization_id', $organization?->id)
-            ->where('type', 'memory_qa')
+            ->whereIn('type', ['memory_qa', 'memory_label', 'note'])
             ->first();
 
         if (!$item) {
@@ -220,94 +230,14 @@ class AssistantMemoryManager extends Component
             ->all();
     }
 
-    private function buildUserMemoryCollectionName(int $userId): string
-    {
-        return 'pa_user_' . $userId;
-    }
-
-    private function ensureUserMemoryCollection(AiAgentService $aiAgentService, int $userId): string
-    {
-        $collectionName = $this->buildUserMemoryCollectionName($userId);
-
-        try {
-            if (!$aiAgentService->collectionExists($collectionName)) {
-                $aiAgentService->createCollection($collectionName, 1024);
-            }
-        } catch (\Throwable $e) {
-            Log::warning('Failed to ensure user memory collection from manager', [
-                'collection' => $collectionName,
-                'error' => $e->getMessage(),
-            ]);
-        }
-
-        return $collectionName;
-    }
-
     private function syncPersonalItemToVector(PersonalAssistantItem $item): void
     {
-        try {
-            $aiAgentService = app(AiAgentService::class);
-            $collectionName = $this->ensureUserMemoryCollection($aiAgentService, (int) $item->user_id);
-
-            $keywords = collect((array) data_get($item->meta, 'keywords', []))
-                ->map(fn ($word) => trim((string) $word))
-                ->filter(fn ($word) => $word !== '')
-                ->values()
-                ->all();
-
-            $contentForEmbedding = implode("\n", array_filter([
-                'Type: ' . (string) $item->type,
-                'Question: ' . (string) ($item->title ?? ''),
-                'Answer: ' . (string) ($item->content ?? ''),
-                !empty($keywords) ? ('Keywords: ' . implode(', ', $keywords)) : '',
-                'Status: ' . (string) ($item->status ?? 'active'),
-            ]));
-
-            $embedding = $aiAgentService->embed($contentForEmbedding);
-            if (!$embedding || !is_array($embedding)) {
-                return;
-            }
-
-            $payload = [
-                'item_id' => 'pa_item_' . $item->id,
-                'user_id' => (int) $item->user_id,
-                'organization_id' => $item->organization_id,
-                'type' => (string) $item->type,
-                'title' => (string) ($item->title ?? ''),
-                'content' => (string) ($item->content ?? ''),
-                'status' => (string) ($item->status ?? 'active'),
-                'keywords' => $keywords,
-                'source' => 'assistant_memory_manager',
-                'updated_at' => $item->updated_at?->toDateTimeString(),
-            ];
-
-            $aiAgentService->addToQdrant($collectionName, $embedding, $payload, 9000000 + (int) $item->id);
-        } catch (\Throwable $e) {
-            Log::warning('Assistant memory sync to Qdrant failed', [
-                'item_id' => $item->id,
-                'user_id' => $item->user_id,
-                'error' => $e->getMessage(),
-            ]);
-        }
+        app(\App\Services\PrivatePersonalVector::class)->sync($item);
     }
 
     private function deletePersonalItemFromVector(int $itemId): void
     {
-        try {
-            $user = Auth::user();
-            if (!$user) {
-                return;
-            }
-
-            $aiAgentService = app(AiAgentService::class);
-            $collectionName = $this->buildUserMemoryCollectionName((int) $user->id);
-            $aiAgentService->deleteDataFromQdrant($collectionName, ['pa_item_' . $itemId]);
-        } catch (\Throwable $e) {
-            Log::warning('Assistant memory delete from Qdrant failed', [
-                'item_id' => $itemId,
-                'error' => $e->getMessage(),
-            ]);
-        }
+        if (Auth::id()) app(\App\Services\PrivatePersonalVector::class)->delete((int)Auth::id(),$itemId);
     }
 
     public function render()
