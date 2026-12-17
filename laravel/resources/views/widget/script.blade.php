@@ -26,8 +26,8 @@
             this.agentPoller = null;
             this.welcomeShown = false;
             this.contactFields = this.normalizeContactFields(this.config.contactFields);
-            this.userInfo = this.loadUserInfo();
-            this.leadCaptured = this.checkLeadCaptured();
+            this.userInfo = this.config.orgId === "kissaquatics" ? {} : this.loadUserInfo();
+            this.leadCaptured = this.config.orgId === "kissaquatics" || this.checkLeadCaptured();
             if (this.config.requireContactForGuests && !this.hasValidRequiredContact(this.userInfo)) {
                 this.leadCaptured = false;
             }
@@ -53,8 +53,10 @@
             this.init();
             this.detectLocation();
             // ISSUE 5B FIX: Load previous messages after init
-            this.loadPersistedMessages();
-            this.syncSessionFromStoredContact();
+            if (this.config.orgId !== "kissaquatics") {
+                this.loadPersistedMessages();
+                this.syncSessionFromStoredContact();
+            }
             if (this.config?.scriptVersion) {
                 console.info('[AI Widget] Script version:', this.config.scriptVersion);
             }
@@ -237,6 +239,11 @@
 
         // ISSUE 5B FIX: Get or create persistent session ID
         getOrCreateSessionId() {
+            if (this.config.orgId === "kissaquatics") {
+                const bytes = new Uint8Array(24);
+                crypto.getRandomValues(bytes);
+                return "session_" + Array.from(bytes, b => b.toString(16).padStart(2,"0")).join("");
+            }
             const key = `ai_session_id_${this.config.orgId}`;
             const timestampKey = `ai_session_timestamp_${this.config.orgId}`;
             
@@ -347,6 +354,7 @@
 
         // ISSUE 5B FIX: Save messages to localStorage
         saveMessages() {
+            if (this.config.orgId === "kissaquatics") return;
             if (this.chatHistoryTtlHours <= 0) {
                 return;
             }
@@ -427,7 +435,7 @@
             // Track page view when widget script loads (delayed to avoid blocking render)
             setTimeout(() => {
                 this.trackAnalytics('page_view', {
-                    referrer: document.referrer || null,
+                    referrer: (this.config.orgId === "kissaquatics" ? "" : document.referrer) || null,
                     user_agent: navigator.userAgent,
                 });
             }, 1500);
@@ -1136,7 +1144,7 @@
                 session_id: this.sessionId,
                 helpful: !!helpful,
                 feedback: feedbackText,
-                page_url: window.location.href,
+                page_url: (this.config.orgId === "kissaquatics" ? window.location.origin + window.location.pathname : window.location.href),
                 message: this.lastBotMessageForFeedback || null,
                 feedback_id: feedbackId,
             };
@@ -1941,8 +1949,8 @@
                         session_id:    this.sessionId,
                         user_info:     this.userInfo,
                         location_info: this.locationInfo || {},
-                        page_url:      window.location.href,
-                        referrer:      document.referrer,
+                        page_url:      (this.config.orgId === "kissaquatics" ? window.location.origin + window.location.pathname : window.location.href),
+                        referrer:      (this.config.orgId === "kissaquatics" ? "" : document.referrer),
                         timezone:      Intl.DateTimeFormat().resolvedOptions().timeZone || '',
                     })
                 }).catch(() => {}); // fire-and-forget; don't block the UX
@@ -2108,9 +2116,9 @@
                     visitor_id: this.sessionId, // Use session ID as visitor ID for widgets
                     session_id: this.sessionId,
                     event_type: eventType,
-                    page_url: window.location.href,
+                    page_url: (this.config.orgId === "kissaquatics" ? window.location.origin + window.location.pathname : window.location.href),
                     page_title: document.title,
-                    referrer: data.referrer !== undefined ? data.referrer : (document.referrer || null),
+                    referrer: data.referrer !== undefined ? data.referrer : ((this.config.orgId === "kissaquatics" ? "" : document.referrer) || null),
                     user_agent: data.user_agent !== undefined ? data.user_agent : navigator.userAgent,
                     timestamp: new Date().toISOString(),
                     event_data: {
@@ -2428,9 +2436,9 @@
                 };
 
                 const urlParams = new URLSearchParams(window.location.search || '');
-                requestBody.page_url = window.location.href;
+                requestBody.page_url = (this.config.orgId === "kissaquatics" ? window.location.origin + window.location.pathname : window.location.href);
                 requestBody.page_title = document.title || null;
-                requestBody.referrer = document.referrer || null;
+                requestBody.referrer = (this.config.orgId === "kissaquatics" ? "" : document.referrer) || null;
                 requestBody.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || null;
                 requestBody.language = navigator.language || null;
                 ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content'].forEach((key) => {

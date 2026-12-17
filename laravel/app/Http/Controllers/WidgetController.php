@@ -6813,7 +6813,7 @@ class WidgetController
         $advice=$prediction['advice'];
         $localMs=(int)round((microtime(true)-$localStart)*1000);
         try {
-            $result=app(\App\Services\ConversationV2\Engine::class)->answer($organization,$message,$history,null,['name'=>$userInfo['name']??null],$advice);
+            $result=app(\App\Services\ConversationV2\Engine::class)->answer($organization,$message,$history,null,['name'=>$userInfo['name']??null,'navigation_context'=>$organization->slug==='kissaquatics'?\App\Services\Widget\KissAquaticsContext::fromUrl($request->input('page_url')):[]],$advice);
         } catch (\Throwable $e) {
             Log::warning('V2 live engine unavailable',['organization_id'=>$organization->id,'exception'=>get_class($e)]);
             return null;
@@ -16578,6 +16578,10 @@ class WidgetController
         if (!$this->isWidgetRequestAllowedForOrganization($organization, $request)) {
             return response()->json(['session_id' => null, 'messages' => []], 403)
                 ->header('X-Robots-Tag', 'noindex, nofollow');
+        }
+
+        if ($organization->slug === 'kissaquatics') {
+            return response()->json(['session_id' => null, 'messages' => []])->header('X-Robots-Tag', 'noindex, nofollow');
         }
 
         $email = strtolower(trim((string) $request->query('email', '')));
