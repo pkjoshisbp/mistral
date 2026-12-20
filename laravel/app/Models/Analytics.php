@@ -11,6 +11,8 @@ class Analytics extends Model
 
     protected static function booted(): void
     {
+        // Retired visitor analytics: prevent any legacy callers from inserting records.
+        static::creating(static fn (): bool => false);
         static::created(function (self $record): void {
             // Analytics ingestion must continue even if the realtime service is offline.
             try {

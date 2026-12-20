@@ -591,7 +591,7 @@ Route::options('/analytics/track', function () { return response('', 204); })
 Route::post('/analytics/track', [AnalyticsController::class, 'track'])
     ->middleware([\App\Http\Middleware\CorsMiddleware::class])
     ->name('analytics.track');
-Route::get('/analytics/dashboard/{orgId}', [AnalyticsController::class, 'dashboard'])->name('analytics.dashboard');
+Route::get('/analytics/dashboard/{orgId}', fn () => response()->json(['message' => 'Analytics retired'], 410))->name('analytics.dashboard');
 
 // Shopify OAuth callback (needs web session middleware for auto-login)
 Route::get('/api/integrations/shopify/oauth/callback', [\App\Http\Controllers\IntegrationController::class, 'shopifyCallback'])
@@ -760,7 +760,7 @@ Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(fun
         Route::get('/credit-packages/create', [\App\Http\Controllers\Admin\PricingController::class, 'createCreditPackage'])->name('credit-packages.create');
         Route::post('/credit-packages', [\App\Http\Controllers\Admin\PricingController::class, 'storeCreditPackage'])->name('credit-packages.store');
     });
-    Route::get('/analytics', \App\Livewire\Admin\AnalyticsDashboard::class)->name('analytics');
+    Route::get('/analytics', fn () => redirect()->route('admin.dashboard'))->name('analytics');
     Route::get('/reviews', function () {
         return view('admin.reviews');
     })->name('reviews');
@@ -876,7 +876,7 @@ Route::middleware(['auth', 'customer'])->prefix('customer')->name('customer.')->
         Route::get('/content', function () {
             return view('customer.content');
         })->name('content');
-        Route::get('/analytics', \App\Livewire\Customer\AnalyticsDashboard::class)->name('analytics');
+        Route::get('/analytics', fn () => redirect()->route('customer.dashboard'))->name('analytics');
         Route::get('/settings', function () {
             return view('customer.settings');
         })->name('settings');

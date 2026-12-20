@@ -155,10 +155,6 @@
                             <i class="fas fa-edit me-2"></i>
                             Manage Content
                         </a>
-                        <a href="{{ route('customer.analytics') }}" class="btn btn-outline-info">
-                            <i class="fas fa-chart-bar me-2"></i>
-                            View Analytics
-                        </a>
                         <a href="{{ route('customer.settings') }}" class="btn btn-outline-warning">
                             <i class="fas fa-cog me-2"></i>
                             Settings

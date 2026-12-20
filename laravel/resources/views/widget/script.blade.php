@@ -2109,39 +2109,7 @@
         }
 
         trackAnalytics(eventType, data = {}) {
-            // Track widget interactions in analytics
-            try {
-                const payload = {
-                    org_id: this.config.orgId,
-                    visitor_id: this.sessionId, // Use session ID as visitor ID for widgets
-                    session_id: this.sessionId,
-                    event_type: eventType,
-                    page_url: (this.config.orgId === "kissaquatics" ? window.location.origin + window.location.pathname : window.location.href),
-                    page_title: document.title,
-                    referrer: data.referrer !== undefined ? data.referrer : ((this.config.orgId === "kissaquatics" ? "" : document.referrer) || null),
-                    user_agent: data.user_agent !== undefined ? data.user_agent : navigator.userAgent,
-                    timestamp: new Date().toISOString(),
-                    event_data: {
-                        widget_event: true,
-                        ...data
-                    }
-                };
-
-                // Send analytics data
-                fetch('{{ config("app.url") }}/api/analytics/track', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify(payload),
-                    keepalive: true
-                }).catch(e => {
-                    // Silent fail - analytics shouldn't break widget
-                    console.debug('Analytics tracking failed:', e);
-                });
-            } catch (e) {
-                // Silent fail
-            }
+            // Visitor analytics has been retired; keep this method for widget compatibility.
         }
 
         isUnansweredResponse(text) {

@@ -16,56 +16,12 @@ class AnalyticsController extends Controller
      */
     public function track(Request $request)
     {
-        try {
-            $orgId = $request->input('org_id');
-            $organization = Organization::find($orgId);
-            
-            if (!$organization) {
-                return response()->json(['error' => 'Organization not found'], 404);
-            }
-
-            // Generate visitor ID if not provided (cookie-based)
-            $visitorId = $request->input('visitor_id') ?: 'visitor_' . Str::random(16);
-            
-            // Generate session ID if not provided
-            $sessionId = $request->input('session_id') ?: 'session_' . Str::random(16);
-            
-            $userAgent = Str::limit((string) $request->userAgent(), 255, '');
-            $locationData = app(LocationService::class)->getRequestLocation($request, [
-                'country' => $request->input('country'),
-                'region' => $request->input('region'),
-                'city' => $request->input('city'),
-            ]);
-
-            $data = [
-                'organization_id' => $orgId,
-                'visitor_id' => $visitorId,
-                'session_id' => $sessionId,
-                'event_type' => $request->input('event_type', 'page_view'),
-                'page_url' => $request->input('page_url'),
-                'page_title' => $request->input('page_title'),
-                'referrer' => $request->input('referrer'),
-                'user_agent' => $userAgent,
-                'ip_address' => $locationData['ip'] ?? $request->ip(),
-                'country' => $locationData['country'] ?? null,
-                'region' => $locationData['region'] ?? null,
-                'city' => $locationData['city'] ?? null,
-                'event_data' => $request->input('event_data', []),
-                'time_on_page' => $request->input('time_on_page', 0)
-            ];
-
-            Analytics::create($data);
-
-            return response()->json([
-                'success' => true,
-                'visitor_id' => $visitorId,
-                'session_id' => $sessionId
-            ]);
-
-        } catch (\Exception $e) {
-            Log::error('Analytics tracking failed', ['error' => $e->getMessage()]);
-            return response()->json(['error' => 'Tracking failed'], 500);
-        }
+        // Preserve the old client response contract without storing visitor data.
+        return response()->json([
+            'success' => true,
+            'visitor_id' => $request->input('visitor_id') ?: 'visitor_' . Str::random(16),
+            'session_id' => $request->input('session_id') ?: 'session_' . Str::random(16),
+        ]);
     }
 
     /**

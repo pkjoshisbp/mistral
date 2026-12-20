@@ -10,7 +10,7 @@
     const ANALYTICS_CONFIG = {
         apiUrl: '{{ config("app.url") }}/analytics/track',
         orgId: window.ANALYTICS_ORG_ID || null, // Set this in your HTML: <script>window.ANALYTICS_ORG_ID = 3;</script>
-        enabled: true,
+        enabled: false,
         trackPageViews: true,
         trackClicks: true,
         trackScrolling: true,
@@ -34,6 +34,7 @@
         }
 
         init() {
+            if (!ANALYTICS_CONFIG.enabled) return;
             if (ANALYTICS_CONFIG.trackPageViews) {
                 this.trackPageView();
             }
