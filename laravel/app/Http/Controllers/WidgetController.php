@@ -212,6 +212,13 @@ class WidgetController
         $widgetConfig = [
             'orgId' => $organization->slug,
             'orgName' => $displayOrgName,
+            'appearance' => ($settings['widget_appearance'] ?? 'classic') === 'modern' ? 'modern' : 'classic',
+            'assistantTitle' => trim((string)($settings['widget_assistant_title'] ?? '')),
+            'assistantSubtitle' => trim((string)($settings['widget_assistant_subtitle'] ?? '')) ?: 'AI assistant',
+            'windowWidth' => max(340, min(600, (int)($settings['widget_window_width'] ?? 440))),
+            'windowHeight' => max(360, min(900, (int)($settings['widget_window_height'] ?? 680))),
+            'windowRadius' => in_array($settings['border_radius'] ?? '', ['5px', '10px', '15px', '18px', '25px'], true) ? $settings['border_radius'] : '18px',
+            'dimBackground' => (bool)($settings['widget_dim_background'] ?? false),
             'orgWebsite' => $organization->website ?: config('app.url'),
             'contactEmail' => $organization->contact_email ?? null,
             'contactPhone' => $organization->contact_phone ?? null,
@@ -227,7 +234,7 @@ class WidgetController
             'offsetX' => (int)($settings['widget_offset_x'] ?? 20),
             'offsetY' => (int)($settings['widget_offset_y'] ?? 20),
             'primaryColor' => $settings['primary_color'] ?? '#007bff',
-            'botBubbleBgColor' => $this->normalizeHexColor($settings['widget_bot_bubble_bg_color'] ?? '#f4f8f6', '#f4f8f6'),
+            'botBubbleBgColor' => $this->normalizeHexColor($settings['widget_bot_bubble_bg_color'] ?? '#ffffff', '#ffffff'),
             'botBubbleTextColor' => $this->normalizeHexColor($settings['widget_bot_bubble_text_color'] ?? '#000000', '#000000'),
             'widgetIconColor' => $resolvedIconColor,
             'widgetButtonBgType' => $settings['widget_button_bg_type'] ?? 'gradient',
@@ -314,7 +321,7 @@ class WidgetController
             'primaryColor' => $settings['primary_color'] ?? '#007bff',
             'secondaryColor' => $settings['secondary_color'] ?? '#f8f9fa',
             'textColor' => $settings['text_color'] ?? '#333333',
-            'botBubbleBgColor' => $this->normalizeHexColor($settings['widget_bot_bubble_bg_color'] ?? '#f4f8f6', '#f4f8f6'),
+            'botBubbleBgColor' => $this->normalizeHexColor($settings['widget_bot_bubble_bg_color'] ?? '#ffffff', '#ffffff'),
             'botBubbleTextColor' => $this->normalizeHexColor($settings['widget_bot_bubble_text_color'] ?? '#000000', '#000000'),
             'borderRadius' => $settings['border_radius'] ?? '10px',
             'iconColor' => $resolvedIconColor,
@@ -6813,7 +6820,7 @@ class WidgetController
         $advice=$prediction['advice'];
         $localMs=(int)round((microtime(true)-$localStart)*1000);
         try {
-            $result=app(\App\Services\ConversationV2\Engine::class)->answer($organization,$message,$history,null,['name'=>$userInfo['name']??null,'navigation_context'=>$organization->slug==='kissaquatics'?\App\Services\Widget\KissAquaticsContext::fromUrl($request->input('page_url')):[]],$advice);
+            $result=app(\App\Services\ConversationV2\Engine::class)->answer($organization,$message,$history,null,['name'=>$userInfo['name']??null,'contact_email'=>$organization->slug==='kissaquatics'?($userInfo['email']??null):null,'navigation_context'=>$organization->slug==='kissaquatics'?\App\Services\Widget\KissAquaticsContext::fromUrl($request->input('page_url')):[]],$advice);
         } catch (\Throwable $e) {
             Log::warning('V2 live engine unavailable',['organization_id'=>$organization->id,'exception'=>get_class($e)]);
             return null;
@@ -16284,6 +16291,9 @@ class WidgetController
             'theme' => $organization->settings['widget_theme'] ?? 'default',
             'position' => $organization->settings['widget_position'] ?? 'bottom-right',
             'primaryColor' => $organization->settings['primary_color'] ?? '#007bff',
+            'requireContactForGuests' => (bool) ($organization->settings['require_contact_for_guests'] ?? false),
+            'contactFields' => is_array($organization->settings['widget_contact_fields'] ?? null)
+                ? $organization->settings['widget_contact_fields'] : [],
             'feedbackEnabled' => array_key_exists('widget_feedback_enabled', $organization->settings ?? [])
                 ? (bool) $organization->settings['widget_feedback_enabled']
                 : true,

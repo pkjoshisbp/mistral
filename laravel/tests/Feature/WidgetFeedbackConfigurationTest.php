@@ -12,6 +12,30 @@ class WidgetFeedbackConfigurationTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_contact_policy_and_fields_are_exposed_to_native_widget(): void
+    {
+        $fields = [
+            ['key' => 'city', 'label' => 'City', 'type' => 'text', 'required' => true],
+        ];
+        $organization = $this->organization([
+            'require_contact_for_guests' => true,
+            'widget_contact_fields' => $fields,
+        ]);
+
+        $this->get("/widget/{$organization->slug}/config")
+            ->assertOk()
+            ->assertJsonPath('requireContactForGuests', true)
+            ->assertJsonPath('contactFields', $fields);
+
+        $organization->settings = ['require_contact_for_guests' => false];
+        $organization->save();
+
+        $this->get("/widget/{$organization->slug}/config")
+            ->assertOk()
+            ->assertJsonPath('requireContactForGuests', false)
+            ->assertJsonPath('contactFields', []);
+    }
+
     public function test_feedback_is_enabled_by_default_for_existing_organizations(): void
     {
         $organization = $this->organization([]);
