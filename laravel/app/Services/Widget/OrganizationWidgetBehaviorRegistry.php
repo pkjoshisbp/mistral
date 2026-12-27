@@ -60,6 +60,40 @@ class OrganizationWidgetBehaviorRegistry
             : null;
     }
 
+    public function platformBillingInstruction(Organization $organization, string $message, array $userInfo): string
+    {
+        return app(PlatformBillingContext::class)->instruction($organization, $message, $userInfo);
+    }
+
+    public function predefinedResponse(Organization $organization, string $message, array $history): ?string
+    {
+        if (strtolower(trim((string) $organization->slug)) !== 'kissaquatics') {
+            return null;
+        }
+
+        return (new \App\Services\Widget\Behaviors\KissAquaticsLoginRecovery)->response($message, $history, (bool) config('services.kiss_guest_email_recovery_enabled', false));
+    }
+
+    public function supportsAnonymousLoginHelp(Organization $organization): bool
+    {
+        return (bool) config('services.kiss_guest_email_recovery_enabled',false) &&
+            strtolower(trim((string) $organization->slug)) === 'kissaquatics';
+    }
+
+    /** Contact-policy exception for recovery-only guest entry points. */
+    public function allowsAnonymousLoginHelp(Organization $organization, string $pageUrl, bool $guestFlutter = false): bool
+    {
+        if (!$this->supportsAnonymousLoginHelp($organization)) return false;
+        $parts=parse_url($pageUrl);
+        if ($parts===false || ($parts['scheme']??'')!=='https') return false;
+        $host=strtolower($parts['host']??'');
+        $path=rtrim($parts['path']??'','/');
+        if (in_array($host,['kissaquatics.com','www.kissaquatics.com'],true)) {
+            return in_array($path,['/login','/forgot-password','/login-assistance','/login-assistance/email'],true);
+        }
+        return $guestFlutter && $host==='ai-chat.support' && $path==='/flutter-chat.html';
+    }
+
     public function preferredFaqMatch(Organization $organization, string $message): ?array
     {
         return $this->behaviorFor($organization)?->preferredFaqMatch($organization, $message);

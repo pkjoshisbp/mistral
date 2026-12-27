@@ -11,9 +11,65 @@
         return;
     }
 
+/* Staged client-side integration. Invoke for trusted recovery action only.
+   Secrets are never written into the history, localStorage or AI messages. */
+async function mountGuestEmailRecovery(container) {
+  if (container.dataset.recoveryMounted) return;
+  container.dataset.recoveryMounted = 'true';
+  const panel = document.createElement('div');
+  container.appendChild(panel);
+  const append = (tag, content) => {
+    const el = document.createElement(tag); el.textContent = content; panel.appendChild(el); return el;
+  };
+  append('p','Preparing a secure verification request…');
+  try {
+    const secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), b=>b.toString(16).padStart(2,'0')).join('');
+    const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(secret))),b=>b.toString(16).padStart(2,'0')).join('');
+    const response = await fetch('https://kissaquatics.com/api/v1/auth/guest-email-recovery',{
+      method:'POST',credentials:'omit',cache:'no-store',headers:{'Content-Type':'application/json','Accept':'application/json'},
+      body:JSON.stringify({redemption_hash:hash})
+    });
+    if (!response.ok) throw Error('Issue failed');
+    const data = await response.json();
+    if (!/^KA-[A-F0-9]{32}$/.test(data.reference)) throw Error('Invalid response');
+    // The generic no-form page is a fallback only. Do not confuse visitors
+    // with two links after this browser has received its own secure request.
+    for (const a of container.querySelectorAll('a')) {
+      if (!panel.contains(a) && a.href === 'https://kissaquatics.com/login-assistance/email') a.remove();
+    }
+
+    panel.replaceChildren();
+    append('p','Send this email from your registered Kiss Aquatics email address:');
+    append('p','To: verify@kissaquatics.com');
+    const subject = 'OTP Request - '+data.reference;
+    append('p','Subject: '+subject);
+    const emailLink=append('a','Open email app');
+    emailLink.href='mailto:verify@kissaquatics.com?subject='+encodeURIComponent(subject);
+    append('p','After sending, use the secure link below. This request expires in 10 minutes.');
+    const link=append('a','Verify and continue to login');
+    link.href='https://kissaquatics.com/login-assistance/email#'+new URLSearchParams({ref:data.reference,proof:secret});
+    link.target='_blank'; link.rel='noopener noreferrer';
+    append('p','Only send a subject generated in your own chat. Never share this login link or use a code another person gave you.');
+  } catch (_) {
+    panel.replaceChildren();
+    append('p','Secure verification is temporarily unavailable. Use the existing login assistance page or contact Kiss Aquatics staff.');
+    const fallback=append('a','Login assistance');fallback.href='https://kissaquatics.com/login-assistance';
+  }
+}
+
+
     class AiChatWidget {
         constructor(config) {
             this.config = config;
+            const host=window.location.hostname.toLowerCase();
+            const path=window.location.pathname.replace(/\/$/,'');
+            const scope=new URLSearchParams(window.location.search).get('scope') || '';
+            this.anonymousLoginHelp=this.config.anonymousLoginHelpEnabled === true && this.config.orgId === 'kissaquatics' &&
+                ((['kissaquatics.com','www.kissaquatics.com'].includes(host) &&
+                  ['/login','/forgot-password','/login-assistance','/login-assistance/email'].includes(path)) ||
+                 (host==='ai-chat.support' && path==='/flutter-chat.html' && ['guest','login','anonymous'].includes(scope)));
+            if (this.anonymousLoginHelp) this.config.requireContactForGuests=false;
+
             this.isOpen = false;
             this.isExpanded = false;
             this.chatHistoryTtlHours = Number(this.config.chatHistoryTtlHours ?? 24);
@@ -493,7 +549,7 @@
             widget?.style.removeProperty('--ai-visible-top');
 
             const offsetY = Number(this.config?.offsetY || 20);
-            const launcherHeight = 60;
+            const launcherHeight = this.config.appearance === 'modern' ? 0 : 60;
             const breathingSpace = 12;
             const viewportHeight = this.getViewportHeight();
             const availableHeight = Math.max(320, viewportHeight - (launcherHeight + offsetY + breathingSpace));
@@ -585,7 +641,7 @@
 
             // Create widget container
             const widgetHTML = `
-                <div id="${widgetId}" class="ai-chat-widget ${this.config.position}" style="--ai-offset-x: ${this.config.offsetX || 20}px; --ai-offset-y: ${this.config.offsetY || 20}px;">
+                <div id="${widgetId}" class="ai-chat-widget ${this.config.position} ${this.config.appearance === 'modern' ? 'ai-chat-modern' : ''}" style="--ai-offset-x: ${this.config.offsetX || 20}px; --ai-offset-y: ${this.config.offsetY || 20}px;">
                     <!-- Chat Button -->
                     <div id="${buttonId}" class="ai-chat-button">
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" style="color:${this.config.widgetIconColor || '#ffffff'};fill:${this.config.widgetIconColor || '#ffffff'};">
@@ -615,10 +671,9 @@
                                 </div>
                             ` : ''}
                             <div class="ai-chat-header-info" style="display:flex!important;flex-direction:column!important;flex:1 1 auto!important;min-width:0!important;margin:0!important;padding:0!important;overflow:hidden!important;">
-                                <div class="ai-chat-title" style="margin:0 0 4px 0!important;padding:0!important;">${this.config.orgName}</div>
+                                <div class="ai-chat-title" style="margin:0 0 4px 0!important;padding:0!important;">${this.escapeHtml(this.config.assistantTitle || this.config.orgName)}</div>
                                 <div class="ai-chat-status" style="display:flex!important;align-items:center!important;gap:6px!important;margin:0!important;padding:0!important;">
-                                    <span class="ai-chat-status-dot" style="margin:0!important;padding:0!important;flex-shrink:0!important;"></span>
-                                    Online
+                                    ${this.escapeHtml(this.config.assistantSubtitle || 'AI assistant')}
                                 </div>
                             </div>
                             <div class="ai-chat-header-actions" style="display:flex!important;align-items:center!important;gap:8px!important;flex:0 0 auto!important;margin:0!important;padding:0!important;">
@@ -701,6 +756,12 @@
         applyHostCSSResetFixes() {
             const widget = document.getElementById(this.ids.widget);
             if (!widget) return;
+            widget.style.setProperty('--ai-window-width', (this.config.windowWidth || 440) + 'px');
+            widget.style.setProperty('--ai-window-height', (this.config.windowHeight || 680) + 'px');
+            widget.style.setProperty('--ai-window-radius', this.config.windowRadius || '18px');
+            widget.style.setProperty('--ai-on-primary', this.primaryContrast(this.config.primaryColor));
+            widget.classList.toggle('ai-chat-dim', this.config.dimBackground === true);
+            widget.classList.toggle('ai-chat-modern', this.config.appearance === 'modern');
 
             // Helper: apply map of property->value with !important
             const fix = (selector, props) => {
@@ -719,7 +780,7 @@
                 'width': '100%',
                 'margin': '0',
                 'padding': 'var(--ai-header-padding, calc(18px + env(safe-area-inset-top)) 22px 18px 22px)',
-                'gap': '14px',
+                'gap': '10px',
                 'box-sizing': 'border-box',
             });
 
@@ -736,7 +797,7 @@
 
             // Title
             fix('.ai-chat-title', {
-                'margin': '0 0 4px 0',
+                'margin': '0 0 2px 0',
                 'padding': '0',
                 'display': 'block',
             });
@@ -896,7 +957,7 @@
             button.addEventListener('click', () => {
                 const notification = document.getElementById(this.ids.notification);
                 if (notification) {
-                    notification.style.display = 'none';
+                    notification.style.setProperty('display', 'none', 'important');
                 }
             });
 
@@ -919,6 +980,7 @@
             const widgetEl = document.getElementById(this.ids.widget);
             
             this.isOpen = !this.isOpen;
+            widgetEl?.classList.toggle('ai-chat-open', this.isOpen);
             
             if (this.isOpen) {
                 chatWindow.style.setProperty('display', 'flex', 'important');
@@ -952,6 +1014,8 @@
                     // Show welcome message if no messages yet
                     if (this.messages.length === 0) {
                         this.showWelcomeMessage();
+                    } else if (this.config.appearance === 'modern' && !this.messages.some(msg => msg.sender === 'user')) {
+                        this.showStarterPrompts();
                     }
                 }
 
@@ -1532,7 +1596,7 @@
             el.style.setProperty('background', 'transparent', 'important');
             el.style.setProperty('display', 'flex', 'important');
             el.style.setProperty('flex-direction', 'column', 'important');
-            el.style.setProperty('max-width', 'var(--ai-bubble-width, 82%)', 'important');
+            el.style.setProperty('max-width', sender === 'user' ? '86%' : 'var(--ai-bubble-width, 94%)', 'important');
             el.style.setProperty('width', 'auto', 'important');
             if (sender === 'user') {
                 el.style.setProperty('align-self', 'flex-end', 'important');
@@ -1547,12 +1611,12 @@
             const contentEl = el.querySelector('.ai-chat-message-content');
             if (contentEl) {
                 contentEl.style.setProperty('font-family', "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif", 'important');
-                contentEl.style.setProperty('font-size', '14px', 'important');
-                contentEl.style.setProperty('line-height', '1.5', 'important');
+                contentEl.style.setProperty('font-size', this.config.appearance === 'modern' ? '15px' : '14px', 'important');
+                contentEl.style.setProperty('line-height', this.config.appearance === 'modern' ? '1.6' : '1.55', 'important');
                 contentEl.style.setProperty('font-weight', '400', 'important');
                 contentEl.style.setProperty('letter-spacing', '0', 'important');
-                contentEl.style.setProperty('color', sender === 'user' ? '#ffffff' : (this.config.botBubbleTextColor || '#000000'), 'important');
-                contentEl.style.setProperty('background', sender === 'user' ? this.config.primaryColor : (this.config.botBubbleBgColor || '#f4f8f6'), 'important');
+                contentEl.style.setProperty('color', sender === 'user' ? 'var(--ai-on-primary, #ffffff)' : (sender === 'agent' ? '#1f2a44' : (this.config.botBubbleTextColor || '#000000')), 'important');
+                contentEl.style.setProperty('background', sender === 'user' ? 'var(--ai-primary-color, ' + this.config.primaryColor + ')' : (sender === 'agent' ? '#f1f5ff' : (this.config.botBubbleBgColor || '#ffffff')), 'important');
                 contentEl.style.setProperty('white-space', 'normal', 'important');
             }
         }
@@ -1608,14 +1672,14 @@
             const container = input.parentNode;
             const composer = document.createElement('div');
             composer.className = 'ai-chat-composer';
-            composer.style.cssText = 'display:flex!important;align-items:flex-end!important;gap:4px!important;width:100%!important;min-width:0!important;box-sizing:border-box!important;border:1px solid #cfd6de!important;border-radius:24px!important;background:#fff!important;padding:4px 5px 4px 10px!important;margin:0!important;';
+            composer.style.cssText = 'display:flex!important;align-items:flex-end!important;gap:4px!important;width:100%!important;min-width:0!important;box-sizing:border-box!important;border:1px solid #cfd6de!important;border-radius:14px!important;background:#f5f6f8!important;padding:4px 5px 4px 8px!important;margin:0!important;';
             container.insertBefore(composer,input);
             composer.appendChild(input);
             if (this.voiceMic) composer.appendChild(this.voiceMic);
             composer.appendChild(send);
             const props = {'border':'0','border-radius':'0','box-shadow':'none','background':'transparent','outline':'none','min-width':'0','width':'0','flex':'1 1 0','padding':'9px 5px','min-height':'38px','box-sizing':'border-box'};
             for (const [key,value] of Object.entries(props)) input.style.setProperty(key,value,'important');
-            send.style.cssText = 'display:none!important;flex:0 0 36px!important;width:36px!important;height:36px!important;border-radius:50%!important;box-shadow:none!important;margin:0!important;padding:0!important;align-items:center!important;justify-content:center!important;';
+            send.style.cssText = 'display:none!important;flex:0 0 36px!important;width:36px!important;height:36px!important;border-radius:10px!important;box-shadow:none!important;margin:0!important;padding:0!important;align-items:center!important;justify-content:center!important;';
             send.setAttribute('aria-label','Send message');
             send.title='Send message';
             send.innerHTML='<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-7 7 7-7 7 7"/></svg>';
@@ -1623,10 +1687,10 @@
             svg.style.setProperty('fill','none','important');
             if (this.voiceMic) {
                 this.voiceMic.style.setProperty('border','0','important');
-                this.voiceMic.style.setProperty('border-radius','50%','important');
+                this.voiceMic.style.setProperty('border-radius','10px','important');
             }
             input.addEventListener('focus',()=>composer.style.setProperty('border-color',this.config.primaryColor || '#007bff','important'));
-            input.addEventListener('blur',()=>composer.style.setProperty('border-color','#cfd6de','important'));
+            input.addEventListener('blur',()=>composer.style.setProperty('border-color','#dce1e6','important'));
             this.composerInput=input;
             this.composerSend=send;
             this.updateComposer();
@@ -1642,7 +1706,13 @@
             const showMic=!!mic && !busy && (listening || !hasText);
             const showSend=!busy && hasText && !listening;
             if (mic) mic.style.setProperty('display',showMic?'inline-flex':'none','important');
-            send.style.setProperty('display',showSend?'flex':'none','important');
+            if (this.config.appearance === 'modern') {
+                send.style.setProperty('display','flex','important');
+                send.disabled = !showSend;
+                send.style.setProperty('opacity', showSend ? '1' : '.5', 'important');
+            } else {
+                send.style.setProperty('display',showSend?'flex':'none','important');
+            }
         }
 
         setupVoiceInput(input) {
@@ -1687,6 +1757,14 @@
         }
         stopVoice(){this.stopRecognition();this.stopPlayback();}
 
+        mountSecureRecovery(content, element) {
+            if (this.config.orgId !== 'kissaquatics' || typeof content !== 'string' ||
+                !content.startsWith("I'm sorry you're having trouble receiving your login or password reset code.") ||
+                !content.includes('https://kissaquatics.com/login-assistance/email')) return;
+            const target=element?.querySelector('.ai-chat-message-content');
+            if (target) mountGuestEmailRecovery(target);
+        }
+
         renderMessage(content, sender = 'user', timestamp = null, senderName = null) {
             const messagesContainer = document.getElementById(this.ids.messages);
             if (!messagesContainer) {
@@ -1717,7 +1795,7 @@
                 <div class="ai-chat-message-time" style="margin:4px 0 0 0!important;padding:0!important;display:block!important;">${time}</div>
             `;
             this.applyMessageInlineStyles(messageElement, sender);
-            if (sender === 'bot') this.addVoiceButton(messageElement);
+            if (sender === 'bot') { this.addVoiceButton(messageElement); this.mountSecureRecovery(content,messageElement); }
 
             messagesContainer.appendChild(messageElement);
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
@@ -1764,6 +1842,7 @@
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
 
             contentEl.innerHTML = this.linkify(fullContent);
+            this.mountSecureRecovery(fullContent,messageElement);
             messagesContainer.scrollTop = messagesContainer.scrollHeight;
             this.addVoiceButton(messageElement);
             this.autoReadLatest(messageElement);
@@ -1818,6 +1897,10 @@
             if (leadForm) leadForm.style.display = 'block';
             if (messagesContainer) messagesContainer.style.display = 'none';
             if (inputContainer) inputContainer.style.display = 'none';
+            if (this.config.appearance === 'modern') {
+                messagesContainer?.style.setProperty('display', 'none', 'important');
+                inputContainer?.style.setProperty('display', 'none', 'important');
+            }
             
             // Focus on name input — desktop only; on mobile the keyboard should not pop up automatically
             const nameInput = document.getElementById(this.ids.leadName);
@@ -2072,8 +2155,22 @@
             }).join('');
         }
 
+        primaryContrast(hex) {
+            let value = String(hex || '').replace(/^#/, '');
+            if (/^[0-9a-f]{3}$/i.test(value)) value = value.split('').map(c => c + c).join('');
+            if (!/^[0-9a-f]{6}$/i.test(value)) return '#ffffff';
+            const rgb = [0, 2, 4].map(i => parseInt(value.slice(i, i + 2), 16) / 255)
+                .map(c => c <= .04045 ? c / 12.92 : Math.pow((c + .055) / 1.055, 2.4));
+            const luminance = .2126 * rgb[0] + .7152 * rgb[1] + .0722 * rgb[2];
+            return luminance > .179 ? '#000000' : '#ffffff';
+        }
+
         applyDynamicColors(colors) {
             if (!colors || !colors.primaryColor) return;
+
+            const widget = document.getElementById(this.ids.widget);
+            widget?.style.setProperty('--ai-primary-color', colors.primaryColor);
+            widget?.style.setProperty('--ai-on-primary', this.primaryContrast(colors.primaryColor));
 
             // Apply colors to widget elements dynamically
             const style = document.createElement('style');
@@ -2287,7 +2384,7 @@
                     stream.resolve(false);
                 }
             } else {
-                if (stream.botMessageElement) { this.addVoiceButton(stream.botMessageElement); this.autoReadLatest(stream.botMessageElement); }
+                if (stream.botMessageElement) { this.addVoiceButton(stream.botMessageElement); this.autoReadLatest(stream.botMessageElement); this.mountSecureRecovery(stream.fullResponse,stream.botMessageElement); }
                 this.messages.push({ content: stream.fullResponse, sender: 'bot', timestamp: new Date() });
                 this.saveMessages();
                 if (stream.resolve) {
@@ -2405,6 +2502,7 @@
 
                 const urlParams = new URLSearchParams(window.location.search || '');
                 requestBody.page_url = (this.config.orgId === "kissaquatics" ? window.location.origin + window.location.pathname : window.location.href);
+                if (this.anonymousLoginHelp) requestBody.login_help_context=true;
                 requestBody.page_title = document.title || null;
                 requestBody.referrer = (this.config.orgId === "kissaquatics" ? "" : document.referrer) || null;
                 requestBody.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || null;

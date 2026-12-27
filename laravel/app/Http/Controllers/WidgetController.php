@@ -249,6 +249,7 @@ class WidgetController
                 ? (bool) $settings['widget_feedback_enabled']
                 : true,
             'requireContactForGuests' => (bool)($contactPolicySettings['require_contact_for_guests'] ?? false),
+            'anonymousLoginHelpEnabled' => $this->organizationWidgetBehaviors->supportsAnonymousLoginHelp($organization),
             'contactFields' => is_array($contactPolicySettings['widget_contact_fields'] ?? null) ? $contactPolicySettings['widget_contact_fields'] : [],
             'contactPolicyOrgId' => $contactPolicyOrganization->slug ?: (string) $contactPolicyOrganization->id,
             'starterPrompts' => $starterPrompts,
@@ -490,7 +491,8 @@ class WidgetController
             $visitorContinuityKey = $this->buildVisitorContinuityKey($allUserInfo);
 
             $contactSettings = is_array($organization->settings ?? null) ? $organization->settings : [];
-            if ((bool) ($contactSettings['require_contact_for_guests'] ?? false)) {
+            if ((bool) ($contactSettings['require_contact_for_guests'] ?? false)
+                && !$this->organizationWidgetBehaviors->allowsAnonymousLoginHelp($organization, (string) $request->input('page_url',''), $request->boolean('login_help_context'))) {
                 $name = trim((string) ($allUserInfo['name'] ?? ''));
                 $email = trim((string) ($allUserInfo['email'] ?? ''));
                 $phoneDigits = preg_replace('/\D+/', '', (string) ($allUserInfo['phone'] ?? '')) ?? '';
@@ -3995,7 +3997,8 @@ class WidgetController
         $allUserInfo = array_merge($userInfo, $visitorInfo);
         $visitorContinuityKey = $this->buildVisitorContinuityKey($allUserInfo);
         $contactSettings = is_array($organization->settings ?? null) ? $organization->settings : [];
-        if ((bool) ($contactSettings['require_contact_for_guests'] ?? false)) {
+        if ((bool) ($contactSettings['require_contact_for_guests'] ?? false)
+                && !$this->organizationWidgetBehaviors->allowsAnonymousLoginHelp($organization, (string) $request->input('page_url',''), $request->boolean('login_help_context'))) {
             $name = trim((string) ($allUserInfo['name'] ?? ''));
             $email = trim((string) ($allUserInfo['email'] ?? ''));
             $phoneDigits = preg_replace('/\D+/', '', (string) ($allUserInfo['phone'] ?? '')) ?? '';

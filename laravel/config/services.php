@@ -1,6 +1,7 @@
 <?php
 
 return [
+    'kiss_guest_email_recovery_enabled' => env('KISS_GUEST_EMAIL_RECOVERY_ENABLED', false),
 
     /*
     |--------------------------------------------------------------------------
