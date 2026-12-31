@@ -705,27 +705,39 @@ document.addEventListener('DOMContentLoaded', function () {
     </div>
 </div>
 
+<script src="{{ asset('js/conversation-snapshot/html2canvas-1.4.1.min.js') }}"></script>
+<script src="{{ asset('js/conversation-snapshot/fflate-0.8.2.min.js') }}"></script>
+<script src="{{ asset('js/conversation-snapshot/snapshot-v2.js') }}"></script>
+
 {{-- Conversation Detail Modal --}}
 <div class="modal fade" id="chatConvModal" tabindex="-1" role="dialog" aria-labelledby="chatConvModalLabel" aria-hidden="true" wire:ignore.self>
     <div class="modal-dialog modal-xl modal-dialog-scrollable" role="document">
         <div class="modal-content">
             @if($modalConversation)
-            <div class="modal-header bg-info">
+            <div class="modal-header bg-info flex-wrap align-items-center">
                 <h5 class="modal-title text-white" id="chatConvModalLabel">
                     <i class="fas fa-comments mr-2"></i>
-                    {{ $modalConversation->visitor_name ?? 'Anonymous' }}
+                    <span data-snapshot-visitor-name>{{ $modalConversation->visitor_name ?? 'Anonymous' }}</span>
                     <small class="ml-2 opacity-75">— {{ $modalConversation->organization->name ?? '' }}</small>
                 </h5>
+                <div class="d-flex flex-wrap align-items-center ml-auto mr-2" data-snapshot-controls wire:key="snapshot-controls-{{ $modalConversation->id }}">
+                    <label class="small text-white mb-0 mr-2" title="Include visitor details and internal usage where available. Message text is always included; review it before sharing.">
+                        <input type="checkbox" data-snapshot-include autocomplete="off"> Include details
+                    </label>
+                    <button type="button" class="btn btn-light btn-sm" data-conversation-snapshot="{{ $modalConversation->id }}" title="Download the entire conversation as a JPG">
+                        <i class="fas fa-camera mr-1"></i> Snapshot JPG
+                    </button>
+                </div>
                 <button type="button" class="close text-white" wire:click="closeConversationModal" aria-label="Close">
                     <span aria-hidden="true">&times;</span>
                 </button>
             </div>
             <div class="modal-body" style="max-height:62vh;overflow-y:auto;">
-                <div class="border rounded p-2 mb-3">
+                <div class="border rounded p-2 mb-3" data-snapshot-private>
                     @include('livewire.admin.partials.conversation-token-usage',['usage'=>$usageByConversation[$modalConversation->organization_id.':'.$modalConversation->conversation_id]??null])
                 </div>
                 @if($modalConversation->visitor_email || $modalConversation->visitor_country)
-                    <div class="mb-3 p-2 bg-light rounded d-flex flex-wrap gap-2" style="font-size:13px">
+                    <div class="mb-3 p-2 bg-light rounded d-flex flex-wrap gap-2" style="font-size:13px" data-snapshot-private>
                         @if($modalConversation->visitor_email)
                             <span><i class="fas fa-envelope mr-1 text-muted"></i>{{ $modalConversation->visitor_email }}</span>
                         @endif
@@ -811,7 +823,7 @@ document.addEventListener('DOMContentLoaded', function () {
                                 @endif
                                 <time class="text-muted local-ts" data-utc="{{ ($message->sent_at ?? $message->created_at)->utc()->toISOString() }}">{{ ($message->sent_at ?? $message->created_at)->format('d M H:i:s') }}</time>
                                 @if($isUser)
-                                    <span class="badge badge-primary ml-1">{{ $sender }}</span>
+                                    <span class="badge badge-primary ml-1" data-snapshot-visitor-name>{{ $sender }}</span>
                                 @endif
                             </div>
                             <div class="{{ $isUser ? 'bg-primary text-white' : 'bg-light border' }} d-inline-block p-2 rounded" style="max-width:85%;word-break:break-word;text-align:left">
