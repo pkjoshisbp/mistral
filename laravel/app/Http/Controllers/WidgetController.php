@@ -6857,7 +6857,7 @@ class WidgetController
         $this->debugData['input_tokens']=$usage['input_tokens']??null;
         $this->debugData['output_tokens']=$usage['output_tokens']??null;
         $this->debugData['total_elapsed_ms']=(int)round((microtime(true)-$startedAt)*1000);
-        $this->mergeDebugExtra(['local_advice'=>$advice,'local_elapsed_ms'=>$localMs,'classifier_diagnostics'=>$prediction['diagnostics'],'supervisor'=>$result['supervisor']??[],'retrieval_trace'=>$result['tools']??[],'gpt_usage'=>$usage,'gpt_elapsed_ms'=>$result['gpt_elapsed_ms']??null,'v2_response_validation'=>'passed']);
+        $this->mergeDebugExtra(['local_advice'=>$advice,'local_elapsed_ms'=>$localMs,'classifier_diagnostics'=>$prediction['diagnostics'],'supervisor'=>$result['supervisor']??[],'retrieval_trace'=>$result['tools']??[],'gpt_usage'=>$usage,'gpt_calls'=>$result['gpt_calls']??[],'context_metrics'=>$result['context_metrics']??[],'gpt_elapsed_ms'=>$result['gpt_elapsed_ms']??null,'v2_response_validation'=>'passed']);
         try {
             if (($prediction['diagnostics']['mode']??null)!=='production_hybrid')
             $this->mergeDebugExtra(['qwen_shadow_input'=>['fingerprint'=>\App\Services\ConversationV2\HybridShadow::fingerprint($history),'history_count'=>count(array_slice($history,-8))]]);

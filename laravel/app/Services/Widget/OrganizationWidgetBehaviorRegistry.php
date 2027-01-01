@@ -74,6 +74,22 @@ class OrganizationWidgetBehaviorRegistry
         return (new \App\Services\Widget\Behaviors\KissAquaticsLoginRecovery)->response($message, $history, (bool) config('services.kiss_guest_email_recovery_enabled', false));
     }
 
+    public function supportsCompactConversationContext(Organization $organization): bool
+    {
+        return strtolower(trim((string) $organization->slug)) === 'kissaquatics';
+    }
+
+    public function conversationContextPolicy(Organization $organization, string $message, array $history, array $visitor): array
+    {
+        if (!$this->supportsCompactConversationContext($organization)) {
+            return ['compact'=>false, 'mode'=>'default', 'text'=>''];
+        }
+
+        $compact = ($organization->settings['conversation_v2_compact_context'] ?? false) === true;
+        return (new \App\Services\Widget\Behaviors\KissAquaticsContextPolicy)
+            ->instructions($message, $history, $visitor, $compact) + ['compact'=>$compact];
+    }
+
     public function supportsAnonymousLoginHelp(Organization $organization): bool
     {
         return (bool) config('services.kiss_guest_email_recovery_enabled',false) &&

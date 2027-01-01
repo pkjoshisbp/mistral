@@ -303,6 +303,8 @@ document.addEventListener('DOMContentLoaded', function () {
                             'qwen_elapsed_ms' => data_get($extra, 'local_elapsed_ms'),
                             'classifier_diagnostics' => data_get($extra, 'classifier_diagnostics'),
                             'gpt_elapsed_ms' => data_get($extra, 'gpt_elapsed_ms'),
+                            'gpt_calls' => data_get($extra, 'gpt_calls'),
+                            'context_metrics' => data_get($extra, 'context_metrics'),
                             'v2_response_validation' => data_get($extra, 'v2_response_validation'),
                             'supervisor' => data_get($extra, 'supervisor'),
                             'retrieval_trace' => data_get($extra, 'retrieval_trace'),
@@ -516,6 +518,20 @@ document.addEventListener('DOMContentLoaded', function () {
                         @endif
 
                         @endif {{-- Legacy debug layout --}}
+
+                        @if(is_array(data_get($extra, 'gpt_calls')) && count(data_get($extra, 'gpt_calls')))
+                            <div class="mt-2 p-2 border rounded small">
+                                <div class="font-weight-bold mb-1">GPT calls and context usage</div>
+                                <div><strong>Context mode:</strong> {{ data_get($extra, 'context_metrics.tenant_policy', 'default') }}</div>
+                                @foreach(data_get($extra, 'gpt_calls') as $call)
+                                    <div>Call {{ $call['round'] }} — input {{ number_format($call['input_tokens']) }}, cached {{ number_format($call['cached_input_tokens']) }}, output {{ number_format($call['output_tokens']) }}, tool calls {{ $call['tool_calls'] }}, {{ $call['elapsed_ms'] }}ms</div>
+                                @endforeach
+                                <details class="mt-1">
+                                    <summary>Context size details</summary>
+                                    <pre class="small mb-0" style="white-space: pre-wrap">{{ json_encode(data_get($extra, 'context_metrics'), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) }}</pre>
+                                </details>
+                            </div>
+                        @endif
 
                         @if(is_array(data_get($extra, 'qwen_shadow')))
                             <div class="mt-2 p-2 border rounded small">
