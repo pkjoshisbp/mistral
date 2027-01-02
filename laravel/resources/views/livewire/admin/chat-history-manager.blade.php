@@ -373,7 +373,7 @@ document.addEventListener('DOMContentLoaded', function () {
                             </div>
                         @endif
 
-                        @if(($log['response_path'] ?? '') === 'conversation_v2_live')
+                        @if(in_array($log['response_path'] ?? '', ['conversation_v2_live','conversation_v2_provider_unavailable'],true))
                             @include('livewire.admin.partials.v2-debug', ['log' => $log, 'extra' => $extra])
                         @else
                         <div class="row">
@@ -524,7 +524,11 @@ document.addEventListener('DOMContentLoaded', function () {
                                 <div class="font-weight-bold mb-1">GPT calls and context usage</div>
                                 <div><strong>Context mode:</strong> {{ data_get($extra, 'context_metrics.tenant_policy', 'default') }}</div>
                                 @foreach(data_get($extra, 'gpt_calls') as $call)
-                                    <div>Call {{ $call['round'] }} — input {{ number_format($call['input_tokens']) }}, cached {{ number_format($call['cached_input_tokens']) }}, output {{ number_format($call['output_tokens']) }}, tool calls {{ $call['tool_calls'] }}, {{ $call['elapsed_ms'] }}ms</div>
+                                    @if(($call['status'] ?? '') === 'failed')
+                                        <div class="text-danger">Call {{ $call['round'] ?? '—' }} — rejected: {{ $call['error_code'] ?? 'unknown' }}, HTTP {{ $call['http_status'] ?? '—' }}, {{ $call['elapsed_ms'] ?? '—' }}ms</div>
+                                    @else
+                                        <div>Call {{ $call['round'] ?? '—' }} — input {{ number_format($call['input_tokens'] ?? 0) }}, cached {{ number_format($call['cached_input_tokens'] ?? 0) }}, output {{ number_format($call['output_tokens'] ?? 0) }}, tool calls {{ $call['tool_calls'] ?? '—' }}, {{ $call['elapsed_ms'] ?? '—' }}ms</div>
+                                    @endif
                                 @endforeach
                                 <details class="mt-1">
                                     <summary>Context size details</summary>

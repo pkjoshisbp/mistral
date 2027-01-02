@@ -6839,7 +6839,15 @@ class WidgetController
                 'reasoning_tokens'=>$result['reasoning_tokens']??null,
             ]);
         }
-        if(($result['status']??'')!=='ok' || trim($answer)==='' || $this->looksLikeVisibleReasoningLeak($answer)){
+        $providerFailure=in_array($result['failure_code']??null,['insufficient_quota','quota_circuit_open','rate_limited','provider_authentication','not_configured','token_budget_finalization_failed'],true);
+        if($providerFailure){
+            // Do not retry the same unavailable provider via the legacy engine.
+            // Preserve the visitor's message and clearly distinguish the outage from an answer.
+            $answer=($result['failure_code']??null)==='token_budget_finalization_failed'
+                ? 'Sorry, I could not verify a complete answer to your request. Please contact the organization directly for further assistance.'
+                : 'Sorry, our automated assistant is temporarily unavailable. Please try again later or contact the organization directly.';
+            if(filter_var($organization->contact_email,FILTER_VALIDATE_EMAIL)) $answer.=' Email: '.$organization->contact_email.'.';
+        } elseif(($result['status']??'')!=='ok' || trim($answer)==='' || $this->looksLikeVisibleReasoningLeak($answer)){
             Log::warning('V2 live fallback',['organization_id'=>$organization->id,'session_id'=>$sessionId,'local_advice'=>$advice]);
             return null;
         }
@@ -6851,13 +6859,13 @@ class WidgetController
         $this->debugData['organization_id']=$organization->id;
         $this->debugData['session_id']=$sessionId;
         $this->debugData['user_message']=$message;
-        $this->debugData['response_path']='conversation_v2_live';
+        $this->debugData['response_path']=$providerFailure?'conversation_v2_provider_unavailable':'conversation_v2_live';
         $this->debugData['ai_provider']='openai';
         $this->debugData['model_used']=$result['model']??null;
         $this->debugData['input_tokens']=$usage['input_tokens']??null;
         $this->debugData['output_tokens']=$usage['output_tokens']??null;
         $this->debugData['total_elapsed_ms']=(int)round((microtime(true)-$startedAt)*1000);
-        $this->mergeDebugExtra(['local_advice'=>$advice,'local_elapsed_ms'=>$localMs,'classifier_diagnostics'=>$prediction['diagnostics'],'supervisor'=>$result['supervisor']??[],'retrieval_trace'=>$result['tools']??[],'gpt_usage'=>$usage,'gpt_calls'=>$result['gpt_calls']??[],'context_metrics'=>$result['context_metrics']??[],'gpt_elapsed_ms'=>$result['gpt_elapsed_ms']??null,'v2_response_validation'=>'passed']);
+        $this->mergeDebugExtra(['local_advice'=>$advice,'local_elapsed_ms'=>$localMs,'classifier_diagnostics'=>$prediction['diagnostics'],'supervisor'=>$result['supervisor']??[],'retrieval_trace'=>$result['tools']??[],'gpt_usage'=>$usage,'gpt_calls'=>$result['gpt_calls']??[],'context_metrics'=>$result['context_metrics']??[],'gpt_elapsed_ms'=>$result['gpt_elapsed_ms']??null,'v2_response_validation'=>$providerFailure?'provider_unavailable':'passed','provider_failure_code'=>$result['failure_code']??null]);
         try {
             if (($prediction['diagnostics']['mode']??null)!=='production_hybrid')
             $this->mergeDebugExtra(['qwen_shadow_input'=>['fingerprint'=>\App\Services\ConversationV2\HybridShadow::fingerprint($history),'history_count'=>count(array_slice($history,-8))]]);
@@ -6871,6 +6879,7 @@ class WidgetController
         } catch (\Throwable $e) { /* Feedback metadata must not affect chat. */ }
         $conversation=$this->saveConversationToDatabase($organization,$sessionId,$message,$answer,$userInfo,$locationInfo,null);
         $this->writeDebugLog($conversation);
+        if($providerFailure) return $answer; // No further AI calls or misleading success hooks.
         try {
             // Do not overwrite an existing lead's business intent with a functional Qwen label.
             $lead=Lead::where('organization_id',$organization->id)->where('session_id',$sessionId)->first();
@@ -16940,6 +16949,7 @@ class WidgetController
                     'intent_confidence' => $intentResult['confidence'] ?? null,
                     'intent_method' => $intentResult['method'] ?? null,
                     'one_call_envelope_state' => $structuredFollowUpState,
+                    'provider_failure_code' => $this->debugData['extra']['provider_failure_code'] ?? null,
                 ]
             ]);
 
@@ -16965,7 +16975,7 @@ class WidgetController
             $conversation->refresh();
             $conversationMeta = is_array($conversation->metadata) ? $conversation->metadata : [];
             $contextPayloads = $conversationMeta['last_context_payloads'] ?? [];
-            if (!$this->isMinimalAcknowledgementMessage((string) $userMessage)) {
+            if (empty($this->debugData['extra']['provider_failure_code']) && !$this->isMinimalAcknowledgementMessage((string) $userMessage)) {
                 $this->followUpStateService->updatePendingState(
                     $conversation,
                     (string) $userMessage,
